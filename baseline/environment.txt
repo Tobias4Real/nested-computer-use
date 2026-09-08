@@ -1,0 +1,7 @@
+labwc-0.9.6-1.fc44.x86_64
+wlroots0.19-0.19.3-1.fc44.x86_64
+blender-5.2.0-1.fc44.x86_64
+libwayland-client-1.25.0-1.fc44.x86_64
+libxkbcommon-1.13.1-2.fc44.x86_64
+mesa-dri-drivers-26.1.8-1.fc44.x86_64
+Linux-7.1.13-200.fc44.x86_64-x86_64-with-glibc2.43

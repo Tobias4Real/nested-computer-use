@@ -1,0 +1,24 @@
+{
+  "labwc": {
+    "version": "0.9.6",
+    "commit": "12987307a5de32db5acbb3f59d41277373ab969e",
+    "url": "https://github.com/labwc/labwc.git"
+  },
+  "wlroots": {
+    "version": "0.19.3",
+    "pkgconfig": "wlroots-0.19",
+    "runtime_package": "wlroots0.19-0.19.3-1.fc44.x86_64",
+    "source": "https://gitlab.freedesktop.org/wlroots/wlroots/-/tree/0.19.3"
+  },
+  "public_adapter": {
+    "commit": "1571a4eecf325cba4bc9ae2af36b74f8c2d00105",
+    "url": "https://github.com/ifuryst/open-codex-computer-use"
+  },
+  "protocols": {
+    "wlr-screencopy-unstable-v1.xml": "0f50f6187965b02782a12ba346ad950d6031454f6af6e1ac5b341a279ef16d56",
+    "wlr-virtual-pointer-unstable-v1.xml": "3ff6d540be0bc5228195bf072bde42117ea17945a5c2061add5d3cf97d6bb524",
+    "wlr-foreign-toplevel-management-unstable-v1.xml": "ea1008781ec4af7a5ceb131914081405c71336fdd7e600103bcc940c15fc741f",
+    "virtual-keyboard-unstable-v1.xml": "7ad7870003ecd592cae47dc19d277a609b7f18fd7b7be012623cf3225a7294f5",
+    "ncu-control-v1.xml": "5a884f1e4a0cbd586410e055149e4dc9bcb3c18b150a8d812dd420f4768a7c29"
+  }
+}

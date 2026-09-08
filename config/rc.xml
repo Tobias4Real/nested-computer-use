@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <core><decoration>server</decoration><gap>0</gap></core>
+  <keyboard><default/></keyboard>
+  <mouse><default/></mouse>
+  <focus><followMouse>no</followMouse></focus>
+  <windowRules><windowRule identifier="blender"><action name="Maximize"/></windowRule></windowRules>
+</labwc_config>

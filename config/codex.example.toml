@@ -1,0 +1,6 @@
+# Generate a concrete copy using scripts/codex-config.py /tmp/ncu-.../session.json
+[mcp_servers.nested_computer_use]
+command = "/code/misc/nested-computer-use/ncu"
+args = ["mcp", "--session", "/tmp/ncu-YOUR-SESSION/session.json"]
+startup_timeout_sec = 10
+tool_timeout_sec = 60

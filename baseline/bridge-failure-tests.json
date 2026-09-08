@@ -1,0 +1,5 @@
+[
+  "helper: in-flight action aborted and subsequent agent input refused",
+  "compositor: in-flight action aborted and subsequent agent input refused",
+  "mcp_frontend: in-flight action aborted and subsequent agent input refused"
+]

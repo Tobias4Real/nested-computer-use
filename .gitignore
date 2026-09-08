@@ -1,0 +1,12 @@
+/build/
+/vendor/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+!.env.sample
+/session.json
+/config/codex.local.toml

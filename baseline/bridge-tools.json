@@ -1,0 +1,401 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "tools": [
+      {
+        "name": "list_apps",
+        "description": "List running windows only in this isolated Wayland session.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "get_app_state",
+        "description": "Get a fresh output screenshot, window metadata and available AT-SPI tree. Coordinates refer to the entire screenshot, including decorations.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "description": "App ID, unique window title, or session-qualified window ID from list_apps."
+            },
+            "text_limit": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "description": "",
+                  "minimum": 0,
+                  "maximum": 100000
+                },
+                {
+                  "type": "string",
+                  "description": "",
+                  "enum": [
+                    "max"
+                  ]
+                }
+              ]
+            },
+            "max_tree_nodes": {
+              "type": "integer",
+              "description": "",
+              "minimum": 1,
+              "maximum": 2000
+            },
+            "max_tree_depth": {
+              "type": "integer",
+              "description": "",
+              "minimum": 1,
+              "maximum": 64
+            }
+          },
+          "required": [
+            "app"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "click",
+        "description": "Click an AT-SPI element or screenshot coordinates. Observe first; resized screenshots invalidate coordinates.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "description": "App ID, unique window title, or session-qualified window ID from list_apps."
+            },
+            "element_index": {
+              "type": "string",
+              "description": ""
+            },
+            "x": {
+              "type": "number",
+              "description": ""
+            },
+            "y": {
+              "type": "number",
+              "description": ""
+            },
+            "click_count": {
+              "type": "integer",
+              "description": "",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "mouse_button": {
+              "type": "string",
+              "description": "",
+              "enum": [
+                "left",
+                "right",
+                "middle"
+              ]
+            },
+            "modifiers": {
+              "type": "array",
+              "description": "Held modifiers for the action.",
+              "items": {
+                "type": "string",
+                "description": "",
+                "enum": [
+                  "shift",
+                  "ctrl",
+                  "alt",
+                  "super"
+                ]
+              },
+              "maxItems": 4,
+              "uniqueItems": true
+            },
+            "click_method": {
+              "type": "string",
+              "description": "",
+              "enum": [
+                "auto",
+                "accessibility",
+                "app_post",
+                "sky_click",
+                "global"
+              ]
+            }
+          },
+          "required": [
+            "app"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "type_text",
+        "description": "Type literal Unicode text through a virtual Wayland keyboard.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "description": "App ID, unique window title, or session-qualified window ID from list_apps."
+            },
+            "text": {
+              "type": "string",
+              "description": "",
+              "maxLength": 4096
+            }
+          },
+          "required": [
+            "app",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "press_key",
+        "description": "Press an XKB key or chord, such as Return, ctrl+a, shift+F4, or KP_0.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "description": "App ID, unique window title, or session-qualified window ID from list_apps."
+            },
+            "key": {
+              "type": "string",
+              "description": "",
+              "maxLength": 100
+            }
+          },
+          "required": [
+            "app",
+            "key"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "drag",
+        "description": "Drag between screenshot pixels, with optional mouse button and held modifiers.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "description": "App ID, unique window title, or session-qualified window ID from list_apps."
+            },
+            "from_x": {
+              "type": "number",
+              "description": ""
+            },
+            "from_y": {
+              "type": "number",
+              "description": ""
+            },
+            "to_x": {
+              "type": "number",
+              "description": ""
+            },
+            "to_y": {
+              "type": "number",
+              "description": ""
+            },
+            "mouse_button": {
+              "type": "string",
+              "description": "",
+              "enum": [
+                "left",
+                "right",
+                "middle"
+              ]
+            },
+            "modifiers": {
+              "type": "array",
+              "description": "Held modifiers for the action.",
+              "items": {
+                "type": "string",
+                "description": "",
+                "enum": [
+                  "shift",
+                  "ctrl",
+                  "alt",
+                  "super"
+                ]
+              },
+              "maxItems": 4,
+              "uniqueItems": true
+            },
+            "duration_ms": {
+              "type": "integer",
+              "description": "",
+              "minimum": 50,
+              "maximum": 10000
+            }
+          },
+          "required": [
+            "app",
+            "from_x",
+            "from_y",
+            "to_x",
+            "to_y"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "scroll",
+        "description": "Scroll at screenshot coordinates, or use an exposed AT-SPI element. Coordinate scrolling uses wheel steps; pages defaults to 1 (three steps).",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "description": "App ID, unique window title, or session-qualified window ID from list_apps."
+            },
+            "x": {
+              "type": "number",
+              "description": ""
+            },
+            "y": {
+              "type": "number",
+              "description": ""
+            },
+            "element_index": {
+              "type": "string",
+              "description": ""
+            },
+            "direction": {
+              "type": "string",
+              "description": "",
+              "enum": [
+                "up",
+                "down",
+                "left",
+                "right"
+              ]
+            },
+            "pages": {
+              "type": "number",
+              "description": "",
+              "minimum": 0.01,
+              "maximum": 100
+            }
+          },
+          "required": [
+            "app",
+            "direction"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "set_value",
+        "description": "Set text or numeric value through AT-SPI when supported.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "description": "App ID, unique window title, or session-qualified window ID from list_apps."
+            },
+            "element_index": {
+              "type": "string",
+              "description": ""
+            },
+            "value": {
+              "type": "string",
+              "description": ""
+            }
+          },
+          "required": [
+            "app",
+            "element_index",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "select_text",
+        "description": "Select a range of text through AT-SPI when supported.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "description": "App ID, unique window title, or session-qualified window ID from list_apps."
+            },
+            "element_index": {
+              "type": "string",
+              "description": ""
+            },
+            "start": {
+              "type": "integer",
+              "description": "",
+              "minimum": 0
+            },
+            "end": {
+              "type": "integer",
+              "description": "",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "app",
+            "element_index",
+            "start",
+            "end"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "openWorldHint": false
+        }
+      }
+    ]
+  }
+}

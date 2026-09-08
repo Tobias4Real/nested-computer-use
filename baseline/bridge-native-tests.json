@@ -1,0 +1,10 @@
+[
+  "Native nested screenshot works under an independently rendering test host",
+  "Agent mode ignores backend-forwarded host keyboard/pointer; child actions leave test-host app unchanged",
+  "Physical F12 takeover/resume; manual mode accepts forwarded input and rejects MCP actions",
+  "Unprivileged clients cannot bind control, virtual input or capture globals",
+  "Fully obscured native output throttles and recovers when uncovered",
+  "Minimized native preview exhibits frame throttling; capture fails explicitly",
+  "Native capture recovers after the test host restores its window",
+  "Bridge death forces manual input and cannot silently reacquire agent ownership"
+]

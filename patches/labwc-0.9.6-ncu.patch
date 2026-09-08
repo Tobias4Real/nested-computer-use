@@ -1,0 +1,480 @@
+diff --git a/include/ncu.h b/include/ncu.h
+new file mode 100644
+index 0000000..82345eb
+--- /dev/null
++++ b/include/ncu.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef LABWC_NCU_H
++#define LABWC_NCU_H
++#include <stdbool.h>
++#include <stdint.h>
++struct server;
++struct wl_client;
++struct wlr_pointer;
++bool ncu_enabled(void);
++bool ncu_client(const struct wl_client *client);
++bool ncu_input(bool agent);
++bool ncu_pointer(struct wlr_pointer *pointer);
++bool ncu_key(bool agent, uint32_t key, uint32_t state);
++void ncu_init(struct server *server);
++#endif
+diff --git a/protocols/meson.build b/protocols/meson.build
+index 67c0d3d..277874b 100644
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -14,6 +14,7 @@ wayland_scanner_server = generator(
+ )
+ 
+ server_protocols = [
++	'ncu-control-v1.xml',
+ 	wl_protocol_dir / 'stable/xdg-shell/xdg-shell.xml',
+ 	wl_protocol_dir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
+ 	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
+diff --git a/protocols/ncu-control-v1.xml b/protocols/ncu-control-v1.xml
+new file mode 100644
+index 0000000..08a0753
+--- /dev/null
++++ b/protocols/ncu-control-v1.xml
+@@ -0,0 +1,19 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="ncu_control_v1">
++  <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
++  <interface name="ncu_control_v1" version="1">
++    <description summary="Private nested session input lease">
++      Available only to the client created from LABWC_NCU_FD. Mode 0 is manual,
++      1 is agent. Every transition revokes arm and increments epoch. A client
++      must arm the current epoch before input. Disconnect forces manual mode.
++      F12 from a physical keyboard toggles ownership; it is never forwarded.
++    </description>
++    <request name="destroy" type="destructor"/>
++    <request name="set_mode"><arg name="mode" type="uint"/></request>
++    <request name="arm"><arg name="epoch" type="uint"/></request>
++    <request name="disarm"/>
++    <request name="resize"><arg name="width" type="uint"/><arg name="height" type="uint"/><arg name="scale" type="uint"/></request>
++    <event name="state"><arg name="mode" type="uint"/><arg name="epoch" type="uint"/></event>
++    <event name="armed"><arg name="epoch" type="uint"/><arg name="accepted" type="uint"/></event>
++  </interface>
++</protocol>
+diff --git a/src/input/cursor.c b/src/input/cursor.c
+index 9867956..b3a50b3 100644
+--- a/src/input/cursor.c
++++ b/src/input/cursor.c
+@@ -29,6 +29,7 @@
+ #include "input/tablet.h"
+ #include "input/touch.h"
+ #include "labwc.h"
++#include "ncu.h"
+ #include "layers.h"
+ #include "menu/menu.h"
+ #include "output.h"
+@@ -921,6 +922,7 @@ handle_motion(struct wl_listener *listener, void *data)
+ 	struct seat *seat = wl_container_of(listener, seat, on_cursor.motion);
+ 	struct server *server = seat->server;
+ 	struct wlr_pointer_motion_event *event = data;
++	if (!ncu_pointer(event->pointer)) { return; }
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+ 
+@@ -975,6 +977,7 @@ handle_motion_absolute(struct wl_listener *listener, void *data)
+ 	 */
+ 	struct seat *seat = wl_container_of(listener, seat, on_cursor.motion_absolute);
+ 	struct wlr_pointer_motion_absolute_event *event = data;
++	if (!ncu_pointer(event->pointer)) { return; }
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+ 
+@@ -1295,6 +1298,7 @@ handle_button(struct wl_listener *listener, void *data)
+ 	 */
+ 	struct seat *seat = wl_container_of(listener, seat, on_cursor.button);
+ 	struct wlr_pointer_button_event *event = data;
++	if (!ncu_pointer(event->pointer)) { return; }
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+ 
+@@ -1442,6 +1446,7 @@ handle_axis(struct wl_listener *listener, void *data)
+ 	struct seat *seat = wl_container_of(listener, seat, on_cursor.axis);
+ 	struct server *server = seat->server;
+ 	struct wlr_pointer_axis_event *event = data;
++	if (!ncu_pointer(event->pointer)) { return; }
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+ 
+diff --git a/src/input/gestures.c b/src/input/gestures.c
+index b40da82..3dc15fb 100644
+--- a/src/input/gestures.c
++++ b/src/input/gestures.c
+@@ -4,6 +4,7 @@
+ #include <wlr/types/wlr_pointer_gestures_v1.h>
+ #include "common/macros.h"
+ #include "labwc.h"
++#include "ncu.h"
+ #include "idle.h"
+ 
+ static void
+@@ -11,6 +12,7 @@ handle_pinch_begin(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, pinch_begin);
+ 	struct wlr_pointer_pinch_begin_event *event = data;
++	if (!ncu_input(false)) { return; }
+ 
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+@@ -24,6 +26,7 @@ handle_pinch_update(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, pinch_update);
+ 	struct wlr_pointer_pinch_update_event *event = data;
++	if (!ncu_input(false)) { return; }
+ 
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+@@ -38,6 +41,7 @@ handle_pinch_end(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, pinch_end);
+ 	struct wlr_pointer_pinch_end_event *event = data;
++	if (!ncu_input(false)) { return; }
+ 
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+@@ -51,6 +55,7 @@ handle_swipe_begin(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, swipe_begin);
+ 	struct wlr_pointer_swipe_begin_event *event = data;
++	if (!ncu_input(false)) { return; }
+ 
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+@@ -64,6 +69,7 @@ handle_swipe_update(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, swipe_update);
+ 	struct wlr_pointer_swipe_update_event *event = data;
++	if (!ncu_input(false)) { return; }
+ 
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+@@ -77,6 +83,7 @@ handle_swipe_end(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, swipe_end);
+ 	struct wlr_pointer_swipe_end_event *event = data;
++	if (!ncu_input(false)) { return; }
+ 
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+@@ -90,6 +97,7 @@ handle_hold_begin(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, hold_begin);
+ 	struct wlr_pointer_hold_begin_event *event = data;
++	if (!ncu_input(false)) { return; }
+ 
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+@@ -103,6 +111,7 @@ handle_hold_end(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, hold_end);
+ 	struct wlr_pointer_hold_end_event *event = data;
++	if (!ncu_input(false)) { return; }
+ 
+ 	idle_manager_notify_activity(seat->seat);
+ 	cursor_set_visible(seat, /* visible */ true);
+diff --git a/src/input/keyboard.c b/src/input/keyboard.c
+index 0171dcd..791dd13 100644
+--- a/src/input/keyboard.c
++++ b/src/input/keyboard.c
+@@ -16,6 +16,7 @@
+ #include "input/ime.h"
+ #include "input/key-state.h"
+ #include "labwc.h"
++#include "ncu.h"
+ #include "menu/menu.h"
+ #include "session-lock.h"
+ #include "view.h"
+@@ -70,13 +71,13 @@ keyboard_get_all_modifiers(struct seat *seat)
+ 	 * to snap a window to a region during a window move operation.
+ 	 */
+ 	struct input *input;
+-	uint32_t modifiers = wlr_keyboard_get_modifiers(&seat->keyboard_group->keyboard);
++	uint32_t modifiers = ncu_input(false) ? wlr_keyboard_get_modifiers(&seat->keyboard_group->keyboard) : 0;
+ 	wl_list_for_each(input, &seat->inputs, link) {
+ 		if (input->wlr_input_device->type != WLR_INPUT_DEVICE_KEYBOARD) {
+ 			continue;
+ 		}
+ 		struct keyboard *kb = wl_container_of(input, kb, base);
+-		if (kb->is_virtual) {
++		if (kb->is_virtual && ncu_input(true)) {
+ 			modifiers |= wlr_keyboard_get_modifiers(kb->wlr_keyboard);
+ 		}
+ 	}
+@@ -133,6 +134,7 @@ handle_modifiers(struct wl_listener *listener, void *data)
+ 	struct seat *seat = keyboard->base.seat;
+ 	struct server *server = seat->server;
+ 	struct wlr_keyboard *wlr_keyboard = keyboard->wlr_keyboard;
++	if (!ncu_input(keyboard->is_virtual)) { return; }
+ 
+ 	if (server->input_mode == LAB_INPUT_STATE_MOVE) {
+ 		/* Any change to the modifier state re-enable region snap */
+@@ -618,6 +620,7 @@ handle_key(struct wl_listener *listener, void *data)
+ 	struct keyboard *keyboard = wl_container_of(listener, keyboard, key);
+ 	struct seat *seat = keyboard->base.seat;
+ 	struct wlr_keyboard_key_event *event = data;
++	if (!ncu_key(keyboard->is_virtual, event->keycode, event->state)) { return; }
+ 	struct wlr_seat *wlr_seat = seat->seat;
+ 	idle_manager_notify_activity(seat->seat);
+ 
+diff --git a/src/meson.build b/src/meson.build
+index a9afdc4..6c6ba48 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -20,6 +20,7 @@ labwc_sources = files(
+   'resistance.c',
+   'resize-outlines.c',
+   'seat.c',
++  'ncu.c',
+   'server.c',
+   'session-lock.c',
+   'snap-constraints.c',
+diff --git a/src/ncu.c b/src/ncu.c
+new file mode 100644
+index 0000000..2b4894e
+--- /dev/null
++++ b/src/ncu.c
+@@ -0,0 +1,179 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Opt-in, private-FD input ownership for a nested labwc session. */
++#define _POSIX_C_SOURCE 200809L
++#include <stdlib.h>
++#include <stdio.h>
++#include <wlr/backend/wayland.h>
++#include <wlr/types/wlr_seat.h>
++#include <unistd.h>
++#include <linux/input-event-codes.h>
++#include <wayland-server-core.h>
++#include <wlr/interfaces/wlr_keyboard.h>
++#include <wlr/types/wlr_keyboard_group.h>
++#include <wlr/types/wlr_virtual_pointer_v1.h>
++#include "labwc.h"
++#include "input/keyboard.h"
++#include "input/key-state.h"
++#include "input/cursor.h"
++#include "ncu.h"
++#include "output.h"
++#include "output-state.h"
++#include "ncu-control-v1-protocol.h"
++
++static struct server *srv;
++static struct wl_client *owner;
++static struct wl_resource *control;
++static struct wl_listener owner_destroy;
++static bool enabled, agent_mode, armed, resetting;
++static uint32_t epoch = 1;
++
++bool ncu_enabled(void) { return enabled; }
++bool ncu_client(const struct wl_client *client) { return client == owner; }
++bool ncu_input(bool agent) {
++	return !enabled || (!resetting && (agent ? agent_mode && armed : !agent_mode));
++}
++bool ncu_pointer(struct wlr_pointer *pointer) {
++	if (!enabled) { return true; }
++	struct wlr_virtual_pointer_v1 *vp;
++	wl_list_for_each(vp, &srv->seat.virtual_pointer->virtual_pointers, link) {
++		if (&vp->pointer == pointer) {
++			return ncu_client(wl_resource_get_client(vp->resource)) && ncu_input(true);
++		}
++	}
++	return ncu_input(false);
++}
++
++static void reset_keyboard(struct wlr_keyboard *kb) {
++	/* wlr updates keycodes even when labwc discards their input events. */
++	while (kb->num_keycodes) {
++		uint32_t key = kb->keycodes[kb->num_keycodes - 1];
++		struct wlr_keyboard_key_event event = {
++			.keycode = key, .state = WL_KEYBOARD_KEY_STATE_RELEASED,
++			.update_state = true,
++		};
++		wlr_keyboard_notify_key(kb, &event);
++	}
++	wlr_keyboard_notify_modifiers(kb, 0, 0, 0, 0);
++}
++
++static void change_mode(bool mode) {
++	/* Revoke before releasing state; no callbacks may inject while resetting. */
++	armed = false;
++	resetting = true;
++	++epoch;
++	struct seat *seat = &srv->seat;
++	struct wlr_seat *ws = seat->seat;
++	keyboard_cancel_all_keybind_repeats(seat);
++	if (srv->grabbed_view) { interactive_cancel(srv->grabbed_view); }
++	constrain_cursor(srv, NULL);
++	/* End implicit/application grabs and release into the former focus. */
++	wlr_seat_pointer_end_grab(ws);
++	wlr_seat_keyboard_end_grab(ws);
++	while (ws->pointer_state.button_count) {
++		uint32_t button = ws->pointer_state.buttons[0].button;
++		wlr_seat_pointer_notify_button(ws, 0, button, WL_POINTER_BUTTON_STATE_RELEASED);
++		cursor_finish_button_release(seat, button);
++	}
++	wlr_seat_pointer_notify_frame(ws);
++	cursor_context_save(&seat->pressed, NULL);
++	for (uint32_t b = BTN_MOUSE; b <= BTN_TASK; ++b) { cursor_finish_button_release(seat, b); }
++	uint32_t *keys = key_state_pressed_sent_keycodes();
++	int count = key_state_nr_pressed_sent_keycodes();
++	for (int i = 0; i < count; ++i) {
++		wlr_seat_keyboard_notify_key(ws, 0, keys[i], WL_KEYBOARD_KEY_STATE_RELEASED);
++	}
++	for (uint32_t key = 0; key <= KEY_MAX; ++key) {
++		key_state_set_pressed(key, false);
++		key_state_bound_key_remove(key);
++	}
++	struct input *input;
++	wl_list_for_each(input, &seat->inputs, link) {
++		if (input->wlr_input_device->type == WLR_INPUT_DEVICE_KEYBOARD) {
++			struct keyboard *kb = wl_container_of(input, kb, base);
++			reset_keyboard(kb->wlr_keyboard);
++		}
++	}
++	reset_keyboard(&seat->keyboard_group->keyboard);
++	struct wlr_keyboard_modifiers mods = {0};
++	wlr_seat_keyboard_notify_modifiers(ws, &mods);
++	keyboard_reset_current_keybind();
++	/* A queued virtual keymap must not replace the manual keyboard map. */
++	wlr_seat_set_keyboard(ws, &seat->keyboard_group->keyboard);
++	agent_mode = mode && owner;
++	struct output *out;
++	char title[256];
++	snprintf(title, sizeof(title), "Nested Computer Use [%s] - %s - F12 takeover/resume",
++		getenv("NCU_SESSION_ID") ? getenv("NCU_SESSION_ID") : "private",
++		agent_mode ? "AGENT (view only)" : "MANUAL");
++	wl_list_for_each(out, &srv->outputs, link) {
++		if (wlr_output_is_wl(out->wlr_output)) { wlr_wl_output_set_title(out->wlr_output, title); }
++	}
++	resetting = false;
++	if (control) { ncu_control_v1_send_state(control, agent_mode, epoch); }
++}
++
++bool ncu_key(bool agent, uint32_t key, uint32_t state) {
++	if (!enabled) { return true; }
++	if (!agent && key == KEY_F12) {
++		if (!resetting && state == WL_KEYBOARD_KEY_STATE_PRESSED) {
++			change_mode(!agent_mode);
++		}
++		return false;
++	}
++	return ncu_input(agent);
++}
++static void destroy_req(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
++static void mode_req(struct wl_client *c, struct wl_resource *r, uint32_t mode) {
++	if (mode <= 1) { change_mode(mode); }
++}
++static void arm_req(struct wl_client *c, struct wl_resource *r, uint32_t requested) {
++	armed = agent_mode && requested == epoch;
++	ncu_control_v1_send_armed(r, epoch, armed);
++}
++static void disarm_req(struct wl_client *c, struct wl_resource *r) { armed = false; }
++static void resize_req(struct wl_client *c, struct wl_resource *r,
++		uint32_t width, uint32_t height, uint32_t scale) {
++	if (width < 320 || width > 7680 || height < 240 || height > 4320 || scale < 1 || scale > 3) { return; }
++	struct output *out;
++	wl_list_for_each(out, &srv->outputs, link) {
++		wlr_output_state_set_custom_mode(&out->pending, width, height, 0);
++		wlr_output_state_set_scale(&out->pending, scale);
++		if (!output_state_commit(out)) {
++			wlr_output_state_finish(&out->pending);
++			wlr_output_state_init(&out->pending);
++		}
++	}
++}
++static const struct ncu_control_v1_interface impl = {
++	.destroy = destroy_req, .set_mode = mode_req, .arm = arm_req, .disarm = disarm_req, .resize = resize_req,
++};
++static void control_destroy(struct wl_resource *r) {
++	control = NULL;
++	change_mode(false);
++}
++static void bind_control(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
++	if (client != owner || control) { wl_client_post_implementation_error(client, "private NCU control"); return; }
++	control = wl_resource_create(client, &ncu_control_v1_interface, 1, id);
++	wl_resource_set_implementation(control, &impl, NULL, control_destroy);
++	ncu_control_v1_send_state(control, agent_mode, epoch);
++}
++static void disconnect_owner(struct wl_listener *l, void *data) {
++	owner = NULL;
++	change_mode(false);
++	wl_list_remove(&owner_destroy.link);
++}
++void ncu_init(struct server *server) {
++	const char *fdstr = getenv("LABWC_NCU_FD");
++	if (!fdstr) { return; }
++	char *end;
++	long fd = strtol(fdstr, &end, 10);
++	if (*end || fd < 3) { abort(); }
++	srv = server;
++	enabled = true;
++	owner = wl_client_create(server->wl_display, fd);
++	if (!owner) { abort(); }
++	owner_destroy.notify = disconnect_owner;
++	wl_client_add_destroy_listener(owner, &owner_destroy);
++	if (!wl_global_create(server->wl_display, &ncu_control_v1_interface, 1, NULL, bind_control)) { abort(); }
++	unsetenv("LABWC_NCU_FD");
++}
+diff --git a/src/seat.c b/src/seat.c
+index 8aa395c..016670b 100644
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -27,6 +27,7 @@
+ #include "input/keyboard.h"
+ #include "input/key-state.h"
+ #include "labwc.h"
++#include "ncu.h"
+ #include "output.h"
+ #include "session-lock.h"
+ #include "view.h"
+@@ -497,6 +498,7 @@ static void
+ seat_update_capabilities(struct seat *seat)
+ {
+ 	struct input *input = NULL;
++
+ 	uint32_t caps = 0;
+ 
+ 	wl_list_for_each(input, &seat->inputs, link) {
+@@ -534,6 +536,9 @@ handle_new_input(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, new_input);
+ 	struct wlr_input_device *device = data;
++	/* Nested ownership currently supports host pointer/keyboard only. */
++	if (ncu_enabled() && device->type != WLR_INPUT_DEVICE_KEYBOARD
++			&& device->type != WLR_INPUT_DEVICE_POINTER) { return; }
+ 	struct input *input = NULL;
+ 
+ 	switch (device->type) {
+diff --git a/src/server.c b/src/server.c
+index b8abc63..adbe68b 100644
+--- a/src/server.c
++++ b/src/server.c
+@@ -53,6 +53,7 @@
+ #include "idle.h"
+ #include "input/keyboard.h"
+ #include "labwc.h"
++#include "ncu.h"
+ #include "layers.h"
+ #include "magnifier.h"
+ #include "menu/menu.h"
+@@ -303,6 +304,10 @@ server_global_filter(const struct wl_client *client, const struct wl_global *glo
+ 	struct server *server = (struct server *)data;
+ 	/* Silence unused var compiler warnings */
+ 	(void)iface; (void)server;
++	if (ncu_enabled() && !ncu_client(client)
++			&& (protocol_is_privileged(iface) || !strcmp(iface->name, "ncu_control_v1"))) {
++		return false;
++	}
+ 
+ #if HAVE_XWAYLAND
+ 	struct wl_client *xwayland_client = (server->xwayland && server->xwayland->server)
+@@ -639,6 +644,7 @@ server_init(struct server *server)
+ 	server->text_input_manager = wlr_text_input_manager_v3_create(
+ 		server->wl_display);
+ 	seat_init(server);
++	ncu_init(server);
+ 	xdg_shell_init(server);
+ 	kde_server_decoration_init(server);
+ 	xdg_server_decoration_init(server);

@@ -1,0 +1,13 @@
+{
+  "available": false,
+  "checked_at": "2026-09-07",
+  "evidence": [
+    "No Computer Use tools in the active tool catalog",
+    "No computer-use package in ~/.codex/plugins/cache/openai-bundled",
+    "~/.codex/computer-use/config.json contains display strings only",
+    "~/.codex/config.toml contains no Computer Use MCP server entry"
+  ],
+  "schemas": null,
+  "representative_results": null,
+  "compatibility_reference": "Public adapter source is provisional; no claim of installed Codex wire compatibility. Run scripts/capture_mcp.py where the real MCP binary is installed."
+}

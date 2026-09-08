@@ -1,0 +1,185 @@
+"""Computer Use public-adapter vocabulary, with documented Wayland extensions."""
+
+
+def field(kind, description="", **kw):
+    return dict(type=kind, description=description, **kw)
+
+
+S = field("string")
+N = field("number")
+I = field("integer")
+APP = field(
+    "string",
+    "App ID, unique window title, or session-qualified window ID from list_apps.",
+)
+MOD = field(
+    "array",
+    "Held modifiers for the action.",
+    items=field("string", enum=["shift", "ctrl", "alt", "super"]),
+    maxItems=4,
+    uniqueItems=True,
+)
+BUTTON = field("string", enum=["left", "right", "middle"])
+
+
+def tool(name, description, properties, required, read=False):
+    return dict(
+        name=name,
+        description=description,
+        inputSchema=dict(
+            type="object",
+            properties=properties,
+            required=required,
+            additionalProperties=False,
+        ),
+        annotations=dict(readOnlyHint=read, destructiveHint=False, openWorldHint=False),
+    )
+
+
+TOOLS = [
+    tool(
+        "list_apps",
+        "List running windows only in this isolated Wayland session.",
+        {},
+        [],
+        True,
+    ),
+    tool(
+        "get_app_state",
+        "Get a fresh output screenshot, window metadata and available AT-SPI tree. Coordinates refer to the entire screenshot, including decorations.",
+        dict(
+            app=APP,
+            text_limit={
+                "anyOf": [
+                    field("integer", minimum=0, maximum=100000),
+                    field("string", enum=["max"]),
+                ]
+            },
+            max_tree_nodes=field("integer", minimum=1, maximum=2000),
+            max_tree_depth=field("integer", minimum=1, maximum=64),
+        ),
+        ["app"],
+        True,
+    ),
+    tool(
+        "click",
+        "Click an AT-SPI element or screenshot coordinates. Observe first; resized screenshots invalidate coordinates.",
+        dict(
+            app=APP,
+            element_index=S,
+            x=N,
+            y=N,
+            click_count=field("integer", minimum=1, maximum=3),
+            mouse_button=BUTTON,
+            modifiers=MOD,
+            click_method=field(
+                "string",
+                enum=["auto", "accessibility", "app_post", "sky_click", "global"],
+            ),
+        ),
+        ["app"],
+    ),
+    tool(
+        "type_text",
+        "Type literal Unicode text through a virtual Wayland keyboard.",
+        dict(app=APP, text=field("string", maxLength=4096)),
+        ["app", "text"],
+    ),
+    tool(
+        "press_key",
+        "Press an XKB key or chord, such as Return, ctrl+a, shift+F4, or KP_0.",
+        dict(app=APP, key=field("string", maxLength=100)),
+        ["app", "key"],
+    ),
+    tool(
+        "drag",
+        "Drag between screenshot pixels, with optional mouse button and held modifiers.",
+        dict(
+            app=APP,
+            from_x=N,
+            from_y=N,
+            to_x=N,
+            to_y=N,
+            mouse_button=BUTTON,
+            modifiers=MOD,
+            duration_ms=field("integer", minimum=50, maximum=10000),
+        ),
+        ["app", "from_x", "from_y", "to_x", "to_y"],
+    ),
+    tool(
+        "scroll",
+        "Scroll at screenshot coordinates, or use an exposed AT-SPI element. Coordinate scrolling uses wheel steps; pages defaults to 1 (three steps).",
+        dict(
+            app=APP,
+            x=N,
+            y=N,
+            element_index=S,
+            direction=field("string", enum=["up", "down", "left", "right"]),
+            pages=field("number", minimum=0.01, maximum=100),
+        ),
+        ["app", "direction"],
+    ),
+    tool(
+        "set_value",
+        "Set text or numeric value through AT-SPI when supported.",
+        dict(app=APP, element_index=S, value=S),
+        ["app", "element_index", "value"],
+    ),
+    tool(
+        "select_text",
+        "Select a range of text through AT-SPI when supported.",
+        dict(
+            app=APP,
+            element_index=S,
+            start=field("integer", minimum=0),
+            end=field("integer", minimum=0),
+        ),
+        ["app", "element_index", "start", "end"],
+    ),
+]
+BY_NAME = {t["name"]: t for t in TOOLS}
+
+
+def validate(schema, value, path="arguments"):
+    if "anyOf" in schema:
+        for variant in schema["anyOf"]:
+            try:
+                validate(variant, value, path)
+                return
+            except ValueError:
+                pass
+        raise ValueError(f"{path}: does not match supported types")
+    types = {
+        "object": dict,
+        "array": list,
+        "string": str,
+        "integer": int,
+        "number": (int, float),
+    }
+    if not isinstance(value, types[schema["type"]]) or isinstance(value, bool):
+        raise ValueError(f'{path}: expected {schema["type"]}')
+    if schema["type"] == "object":
+        if set(value) - schema["properties"].keys():
+            raise ValueError(f"{path}: unknown fields")
+        if set(schema.get("required", [])) - value.keys():
+            raise ValueError(f"{path}: missing required fields")
+        for k, v in value.items():
+            validate(schema["properties"][k], v, f"{path}.{k}")
+    if schema["type"] == "array":
+        if len(value) > schema.get("maxItems", 100):
+            raise ValueError(f"{path}: too many items")
+        if schema.get("uniqueItems") and len(set(value)) != len(value):
+            raise ValueError(f"{path}: duplicates")
+        for v in value:
+            validate(schema["items"], v, path)
+    if schema["type"] == "string" and len(value) > schema.get("maxLength", 100000):
+        raise ValueError(f"{path}: too long")
+    if schema["type"] in ("integer", "number"):
+        import math
+
+        if not math.isfinite(value) or not schema.get(
+            "minimum", -1e8
+        ) <= value <= schema.get("maximum", 1e8):
+            raise ValueError(f"{path}: outside bounds")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{path}: unsupported value")

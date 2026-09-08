@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="ncu_control_v1">
+  <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
+  <interface name="ncu_control_v1" version="1">
+    <description summary="Private nested session input lease">
+      Available only to the client created from LABWC_NCU_FD. Mode 0 is manual,
+      1 is agent. Every transition revokes arm and increments epoch. A client
+      must arm the current epoch before input. Disconnect forces manual mode.
+      F12 from a physical keyboard toggles ownership; it is never forwarded.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="set_mode"><arg name="mode" type="uint"/></request>
+    <request name="arm"><arg name="epoch" type="uint"/></request>
+    <request name="disarm"/>
+    <request name="resize"><arg name="width" type="uint"/><arg name="height" type="uint"/><arg name="scale" type="uint"/></request>
+    <event name="state"><arg name="mode" type="uint"/><arg name="epoch" type="uint"/></event>
+    <event name="armed"><arg name="epoch" type="uint"/><arg name="accepted" type="uint"/></event>
+  </interface>
+</protocol>

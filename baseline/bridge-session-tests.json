@@ -1,0 +1,8 @@
+[
+  "AT-SPI click and stale reference rejection",
+  "AT-SPI text setting and text selection",
+  "AT-SPI scrolling returns implementation result or explicit unsupported",
+  "Window discovery and switching",
+  "Resize invalidation and scale-2 coordinate mapping",
+  "Takeover mid-drag (1 ms), held state release, queued action rejection, manual input refusal"
+]

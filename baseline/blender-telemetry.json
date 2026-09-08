@@ -1,0 +1,30 @@
+{
+  "time": 20275.816716334,
+  "objects": [
+    "Camera",
+    "Light",
+    "MCP Cube \u00e4"
+  ],
+  "views": [
+    {
+      "rotation": [
+        0.9398790597915649,
+        0.3376992344856262,
+        -0.01719679869711399,
+        -0.04786206781864166
+      ],
+      "location": [
+        -1.429827094078064,
+        1.0773491859436035,
+        0.8046837449073792
+      ],
+      "distance": 16.26036262512207
+    }
+  ],
+  "gpu": {
+    "vendor": "AMD",
+    "renderer": "AMD Radeon RX 9070 XT (radeonsi, gfx1201, ACO, DRM 3.64, 7.1.13-200.fc44.x86_64)",
+    "version": "4.6 (Core Profile) Mesa 26.1.8"
+  },
+  "active_object": "MCP Cube \u00e4"
+}
