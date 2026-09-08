@@ -78,6 +78,25 @@ the host or start replacement sessions.
 
 ## Codex configuration
 
+For a temporary registration tied to the preview window:
+
+```bash
+./scripts/codex-preview.sh -- blender --factory-startup
+```
+
+The Bash wrapper starts a headless session, launches the supplied argument list,
+registers `nested_computer_use` with its session path, and waits for the preview.
+Closing the preview (or interrupting the wrapper) removes that registration and
+stops the session, including its applications. It refuses to overwrite an existing
+registration. Keep the wrapper running; force-killing it with SIGKILL or a system
+crash cannot run its cleanup trap. Unlike `start --preview`, this wrapper owns the
+preview's lifetime through `ncu preview --session ...`.
+
+Registration changes affect Codex's saved configuration. An already-running
+client may need a reload or restart to reflect them; removing the entry does not
+itself disconnect an existing stdio client. Stopping NCU prevents further actions
+against the session even if Codex still displays its tools.
+
 Generate a configuration for the exact running session:
 
 ```bash
@@ -94,6 +113,34 @@ The server exposes `list_apps`, `get_app_state`, `click`, `type_text`, `press_ke
 [`skills/nested-computer-use/SKILL.md`](skills/nested-computer-use/SKILL.md).
 
 ## Coordinates, observations and ownership
+
+`type_text` accepts up to 128,000 Unicode code points per call; `press_key`
+accepts a key/chord string up to 128 code points long. Typing sends at most 64
+characters per batch, followed by a ping to the focused XDG application. The
+next batch waits for that application's matching pong. There is no fixed
+per-character sleep. Keymaps use 48 ordinary printable key positions, reserving
+Tab and Return for actual control characters. This avoids browsers interpreting punctuation as
+physical control keys. Maps are reused until those positions are exhausted,
+with barriers around changes. A pong acknowledges client responsiveness,
+not completed application edits; inspect the resulting observation before
+continuing. Successful results include `text_input` delivery metadata.
+
+Each pong has a one-second deadline; the whole typing operation has a 120-second
+deadline including queue time. Typing pins keyboard focus for its input lease
+and blocks other serialized actions while running. Takeover/cancellation remains available
+between short waits. Timeout, focus loss, or cancellation stops further input
+and may leave partial text. Inspect before retrying. Newlines and tabs remain
+keyboard events and may trigger application actions. High per-key application
+cost can still make large inputs exceed the deadline.
+
+Run `./scripts/build.sh`, start a new session, and reconnect the MCP client to
+load the code and schemas. The helper requires the rebuilt compositor's NCU
+control interface v2. Generated/example MCP configurations allow 150 seconds per
+tool call; update existing configurations to `tool_timeout_sec = 150` (larger
+existing values also work). Local tool-call connections allow 140 seconds,
+leaving headroom around the internal deadline for cleanup and observation.
+See [the text input investigation](docs/text-input-investigation.md) for live
+timings, timeout behavior, and acknowledgement limits.
 
 - Screenshots are PNG MCP image blocks plus text and `structuredContent`
   metadata. They cover the **whole output**, including decorations and any

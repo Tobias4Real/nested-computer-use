@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="ncu_control_v1">
   <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
-  <interface name="ncu_control_v1" version="1">
+  <interface name="ncu_control_v1" version="2">
     <description summary="Private nested session input lease">
       Available only to the client created from LABWC_NCU_FD. Mode 0 is manual,
       1 is agent. Every transition revokes arm and increments epoch. A client
@@ -15,5 +15,18 @@
     <request name="resize"><arg name="width" type="uint"/><arg name="height" type="uint"/><arg name="scale" type="uint"/></request>
     <event name="state"><arg name="mode" type="uint"/><arg name="epoch" type="uint"/></event>
     <event name="armed"><arg name="epoch" type="uint"/><arg name="accepted" type="uint"/></event>
+    <request name="read_barrier" since="2">
+      <description summary="Wait for the focused XDG client to read a ping">
+        Pins the keyboard focus for this arm lease. A unique XDG ping follows
+        preceding input; the matching pong completes the barrier. This proves
+        client responsiveness, not application text insertion. Only one barrier
+        may be pending. The compositor enforces a 1000 ms deadline.
+      </description>
+      <arg name="epoch" type="uint"/><arg name="cookie" type="uint"/>
+    </request>
+    <event name="barrier_done" since="2">
+      <arg name="cookie" type="uint"/>
+      <arg name="status" type="uint" summary="0 read, 1 revoked, 2 unsupported focus, 3 timeout, 4 focus lost, 5 busy"/>
+    </event>
   </interface>
 </protocol>

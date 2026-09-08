@@ -1,4 +1,34 @@
-# Validation record — 2026-09-07
+# Validation record — 2026-09-08
+
+Helium punctuation follow-up: the rebuilt client and `./scripts/validate.sh`
+passed, including nine unit tests and 12 browser cases. The exact reported
+YouTube URL, embedded dots, ASCII punctuation across keymap changes, and BMP
+Unicode now arrive exactly in both the address bar and a page text field.
+Printable text no longer uses physical control-key positions. A separate Helium
+supplementary-plane emoji limitation is recorded in the
+[investigation](docs/text-input-investigation.md#helium-punctuation-regression).
+The full-size measurements below are from the earlier receiver-batching trials.
+
+`./scripts/build.sh`, `./scripts/validate.sh`, and
+`python3 tests/text_input.py --full` passed for receiver-paced text input. The
+labwc patch also applies cleanly to the pinned upstream commit, and the protocol
+copies and SHA-256 pins agree. Eight unit tests passed.
+
+The new live tests verify exact Unicode delivery and keymap changes in GTK and
+Blender, a slow GTK receiver, the one-second pong timeout, recovery after timeout,
+MCP cancellation/EOF, mid-text takeover, focus changes, and receiver closure.
+The existing Blender, accessibility, native input isolation, and failure-path
+regression tests also passed. Test sessions were stopped after validation.
+
+The full-size GTK trial delivered all 128,000 characters in 57.16 seconds.
+Blender's Text Editor hit the 120-second deadline with 86,272 characters observed;
+the test verified successful subsequent editing. This is an enforced limit,
+not a claim of completed delivery. The full test accepts exact completion or,
+for that expensive Blender case, a clean deadline followed by successful recovery.
+See [the investigation](docs/text-input-investigation.md) and
+`build/validation/text-input{,-full}.json` for details.
+
+## Original validation — 2026-09-07
 
 `./scripts/build.sh` and `./scripts/validate.sh --keep --preview` passed on Fedora
 44 with the pinned labwc/wlroots versions. The tested GPU is AMD Radeon RX 9070 XT,

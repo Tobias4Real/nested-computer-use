@@ -7,6 +7,8 @@ from bridge import Bridge
 from schemas import TOOLS
 
 ROOT = Path(__file__).resolve().parent.parent
+MAX_REQUEST_BYTES = 2 * 1024 * 1024
+TOOL_CALL_TIMEOUT_SEC = 140
 
 
 def read_session(path):
@@ -29,7 +31,9 @@ def read_session(path):
 def request(path, payload):
     m = read_session(path)
     with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(40)
+        # Calls can queue behind text input. Allow its 120-second deadline plus
+        # cleanup/observation even when this particular call is not type_text.
+        s.settimeout(TOOL_CALL_TIMEOUT_SEC if payload.get("op") == "call" else 40)
         s.connect(m["bridge_socket"])
         s.sendall((json.dumps(payload) + "\n").encode())
         f = s.makefile("rb")
@@ -383,7 +387,7 @@ def serve(runtime, backend, width, height, host):
                         return
 
             try:
-                q = json.loads(self.rfile.readline(1024 * 1024))
+                q = json.loads(self.rfile.readline(MAX_REQUEST_BYTES))
                 op = q.get("op")
                 if op == "call":
                     threading.Thread(target=watch_disconnect, daemon=True).start()

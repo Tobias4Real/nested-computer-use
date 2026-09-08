@@ -4,6 +4,13 @@ import base64, hashlib, json, math, os, select, subprocess, threading, time, uui
 from pathlib import Path
 from schemas import BY_NAME, validate
 
+TEXT_BATCH_SIZE = 64
+TEXT_ACTION_TIMEOUT_SEC = 120
+# Linux evdev positions that normally produce text. Browsers may interpret
+# physical control-key positions (especially Tab) even with printable keysyms.
+TEXT_KEYCODES = (*range(2, 14), *range(16, 28), *range(30, 42), *range(43, 54), 57)
+TEXT_CONTROL_KEYCODES = {"\n": 28, "\r": 28, "\t": 15}
+
 
 class Bridge:
     def __init__(self, root, session, process):
@@ -78,6 +85,7 @@ class Bridge:
             epoch=st["epoch"],
             windows=[dict(w, window_id=self.window_id(w)) for w in st["windows"]],
             outputs=st["outputs"],
+            text_barrier_pending=st.get("text_barrier_pending", False),
             held_input=dict(
                 keys=sorted(self.keys),
                 buttons=sorted(self.buttons),
@@ -104,7 +112,7 @@ class Bridge:
             return dict(supported=False, reason="AT-SPI timeout")
         return json.loads(self.semantic.stdout.readline())
 
-    def observe(self, w, args, settle=False):
+    def observe(self, w, args, settle=False, text_delivery=None):
         start = time.monotonic()
         last = None
         stable = False
@@ -165,6 +173,8 @@ class Bridge:
                 completion="fresh frame; application completion is not guaranteed",
             ),
         )
+        if text_delivery is not None:
+            metadata["text_input"] = text_delivery
         return dict(
             content=[
                 dict(type="text", text=json.dumps(metadata, ensure_ascii=False)),
@@ -227,7 +237,7 @@ class Bridge:
         self.key(resolved["code"], 0, epoch)
         self.mods(0, epoch)
 
-    def type_text(self, text, epoch):
+    def type_text(self, text, epoch, deadline=None):
         if any(
             (ord(c) < 32 and c not in "\n\r\t")
             or 0xD800 <= ord(c) <= 0xDFFF
@@ -235,35 +245,81 @@ class Bridge:
             for c in text
         ):
             raise ValueError("Unsupported control character or Unicode surrogate")
-        # Unicode keysym keymaps avoid clipboard, toolkit-specific IME tricks, and host input.
-        for offset in range(0, len(text), 200):
-            chunk = text[offset : offset + 200]
-            chars = list(dict.fromkeys(chunk))
-            codes = {c: 8 + i for i, c in enumerate(chars)}
-            keycodes = " ".join(
-                f"<K{i}> = {code+8};" for i, code in enumerate(codes.values())
-            )
+        if deadline is None:
+            deadline = time.monotonic() + TEXT_ACTION_TIMEOUT_SEC
+        batches = 0
+
+        def barrier(op, **args):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "Text input exceeded 120 seconds; text may be partial"
+                )
+            result = self.emit(op, epoch, **args)
+            while result.get("pending"):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "Text input exceeded 120 seconds; text may be partial"
+                    )
+                # Each poll blocks at most 10 ms, releasing rpc_lock for takeover.
+                result = self.emit("barrier_poll", epoch)
+
+        # Pin focus and confirm that the receiver is responsive before input.
+        barrier("read_barrier")
+        offset = 0
+        while offset < len(text):
+            # Keep a stable map for as much text as possible. Only change maps
+            # when the next printable character would exhaust the safe positions.
+            codes = {}
+            printable_count = 0
+            end = offset
+            while end < len(text):
+                c = text[end]
+                if c not in codes:
+                    if c in TEXT_CONTROL_KEYCODES:
+                        codes[c] = TEXT_CONTROL_KEYCODES[c]
+                    else:
+                        if printable_count == len(TEXT_KEYCODES):
+                            break
+                        codes[c] = TEXT_KEYCODES[printable_count]
+                        printable_count += 1
+                end += 1
 
             def sym(c):
                 return {"\n": "Return", "\r": "Return", "\t": "Tab"}.get(
                     c, f"U{ord(c):04X}"
                 )
 
+            # CR and LF both mean Return and share one physical key definition.
+            mapped_symbols = {code: sym(c) for c, code in codes.items()}
+            keycodes = " ".join(f"<K{code}> = {code+8};" for code in mapped_symbols)
             symbols = " ".join(
-                f"key <K{i}> {{ [ {sym(c)} ] }};" for i, c in enumerate(chars)
+                f"key <K{code}> {{ [ {symbol} ] }};"
+                for code, symbol in mapped_symbols.items()
             )
             keymap = f'xkb_keymap {{ xkb_keycodes "ncu" {{ minimum=8; maximum=255; {keycodes} }}; xkb_types "ncu" {{ type "ONE_LEVEL" {{ modifiers=None; level_name[Level1]="Any"; }}; }}; xkb_compatibility "ncu" {{ }}; xkb_symbols "ncu" {{ {symbols} }}; }};'
             self.emit("keymap", epoch, text=keymap)
-            for c in chunk:
-                self.key(codes[c], 1, epoch)
-                self.key(codes[c], 0, epoch)
-                time.sleep(0.003)
+            barrier("read_barrier")
+            for pos in range(offset, end, TEXT_BATCH_SIZE):
+                barrier(
+                    "key_batch",
+                    codes=[
+                        codes[c] for c in text[pos : min(pos + TEXT_BATCH_SIZE, end)]
+                    ],
+                )
+                batches += 1
+            offset = end
         self.emit("keymap", epoch)
+        barrier("read_barrier")
+        return dict(
+            characters_sent=len(text), batches=batches, acknowledgement="client_read"
+        )
 
     def call(self, name, args, expected_epoch=None):
         if name not in BY_NAME:
             raise ValueError("Unknown tool")
         validate(BY_NAME[name]["inputSchema"], args)
+        # Include time queued behind another action in the text deadline.
+        text_deadline = time.monotonic() + TEXT_ACTION_TIMEOUT_SEC
         # Record ownership at enqueue, before waiting for another action.
         if name == "click":
             method = args.get("click_method", "auto")
@@ -411,10 +467,17 @@ class Bridge:
                     elif name == "press_key":
                         self.chord(args["key"], epoch)
                     elif name == "type_text":
-                        self.type_text(args["text"], epoch)
+                        text_delivery = self.type_text(
+                            args["text"], epoch, text_deadline
+                        )
                 self.check(self.status(), epoch)
             finally:
                 self.release(epoch)
-            result = self.observe(w, args, settle=True)
+            result = self.observe(
+                w,
+                args,
+                settle=True,
+                text_delivery=text_delivery if name == "type_text" else None,
+            )
             self.check(self.status(), epoch)
             return result

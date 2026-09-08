@@ -81,14 +81,14 @@ TOOLS = [
     ),
     tool(
         "type_text",
-        "Type literal Unicode text through a virtual Wayland keyboard.",
-        dict(app=APP, text=field("string", maxLength=4096)),
+        "Type literal Unicode text through a virtual Wayland keyboard in receiver-paced batches. A client pong has a 1-second deadline; the action has a 120-second deadline. Cancellation or timeout may leave partial text.",
+        dict(app=APP, text=field("string", maxLength=128000)),
         ["app", "text"],
     ),
     tool(
         "press_key",
         "Press an XKB key or chord, such as Return, ctrl+a, shift+F4, or KP_0.",
-        dict(app=APP, key=field("string", maxLength=100)),
+        dict(app=APP, key=field("string", maxLength=128)),
         ["app", "key"],
     ),
     tool(

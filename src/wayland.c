@@ -34,6 +34,8 @@ static struct xkb_keymap *keymap;
 static char *default_keymap;
 static uint32_t epoch, mode;
 static bool armed;
+static uint32_t barrier_cookie, barrier_status;
+static bool barrier_pending;
 static json_object *protocols;
 struct output {
     struct wl_output *proxy;
@@ -129,7 +131,14 @@ static void control_state(void *d, struct ncu_control_v1 *c, uint32_t m, uint32_
 static void control_armed(void *d, struct ncu_control_v1 *c, uint32_t e, uint32_t a) {
     armed = a && epoch == e;
 }
-static const struct ncu_control_v1_listener control_listener = {control_state, control_armed};
+static void control_barrier(void *d, struct ncu_control_v1 *c, uint32_t cookie, uint32_t status) {
+    if (cookie == barrier_cookie) {
+        barrier_pending = false;
+        barrier_status = status;
+    }
+}
+static const struct ncu_control_v1_listener control_listener = {control_state, control_armed,
+                                                                control_barrier};
 static void geometry(void *d, struct wl_output *p, int32_t x, int32_t y, int32_t w, int32_t h,
                      int32_t sub, const char *make, const char *model, int32_t transform) {
     ((struct output *)d)->transform = transform;
@@ -216,7 +225,9 @@ static void global(void *d, struct wl_registry *r, uint32_t id, const char *i, u
     BIND(zwlr_virtual_pointer_manager_v1, pointer_manager, 2);
     BIND(zwp_virtual_keyboard_manager_v1, keyboard_manager, 1);
     if (!strcmp(i, "ncu_control_v1")) {
-        control = wl_registry_bind(r, id, &ncu_control_v1_interface, 1);
+        if (v < 2)
+            die("NCU control v2 required; rebuild labwc and start a new session");
+        control = wl_registry_bind(r, id, &ncu_control_v1_interface, 2);
         ncu_control_v1_add_listener(control, &control_listener, NULL);
     }
     if (!strcmp(i, "zwlr_foreign_toplevel_manager_v1")) {
@@ -370,6 +381,7 @@ static json_object *status(void) {
     INT(r, "epoch", epoch);
     STR(r, "mode", mode ? "agent" : "manual");
     BOOL(r, "armed", armed);
+    BOOL(r, "text_barrier_pending", barrier_pending);
     for (struct window *w = windows; w; w = w->next)
         if (w->proxy) {
             json_object *j = obj();
@@ -397,6 +409,43 @@ static json_object *status(void) {
     ADD(r, "outputs", outs);
     return r;
 }
+static json_object *barrier_result(void) {
+    if (!mode || !armed)
+        return error("ownership revoked during text input");
+    if (barrier_pending) {
+        json_object *r = obj();
+        BOOL(r, "pending", true);
+        return r;
+    }
+    switch (barrier_status) {
+    case 0:
+        return obj();
+    case 1:
+        return error("ownership revoked during text input");
+    case 2:
+        return error("text input requires a focused XDG application");
+    case 3:
+        return error("text input client did not answer ping within 1000 ms; text may be partial");
+    case 4:
+        return error("text input focus lost or application closed; text may be partial");
+    default:
+        return error("text input barrier already pending");
+    }
+}
+static json_object *start_barrier(uint32_t requested_epoch) {
+    barrier_pending = true;
+    barrier_status = 0;
+    ncu_control_v1_read_barrier(control, requested_epoch, ++barrier_cookie);
+    /* Return to Python between short waits, allowing mode/cancellation RPCs. */
+    pump(0);
+    return barrier_result();
+}
+static bool text_keycode(int64_t code) {
+    /* Keep in sync with bridge.py's printable positions and Tab/Return. Never
+     * map ordinary text onto physical editing, modifier, or function keys. */
+    return (code >= 2 && code <= 13) || (code >= 16 && code <= 27) || (code >= 30 && code <= 41) ||
+           (code >= 43 && code <= 53) || code == 57 || code == 15 || code == 28;
+}
 static json_object *command(json_object *q) {
     sync_display();
     const char *op = str(q, "op");
@@ -414,6 +463,12 @@ static json_object *command(json_object *q) {
     if (!strcmp(op, "arm")) {
         ncu_control_v1_arm(control, num(q, "epoch"));
         sync_display();
+        /* A revoked text action cannot restore its temporary map. Reset it on
+         * the next valid lease before resolving/sending ordinary key chords. */
+        if (armed) {
+            set_keymap(default_keymap);
+            sync_display();
+        }
         return armed ? status() : error("ownership revoked");
     }
     if (!strcmp(op, "resize")) {
@@ -465,6 +520,34 @@ static json_object *command(json_object *q) {
     }
     if (!mode || !armed || num(q, "epoch") != epoch)
         return error("ownership revoked");
+    if (!strcmp(op, "read_barrier")) {
+        if (barrier_pending)
+            return error("text input barrier already pending");
+        return start_barrier(epoch);
+    }
+    if (!strcmp(op, "barrier_poll")) {
+        if (barrier_pending)
+            pump(10);
+        return barrier_result();
+    }
+    if (!strcmp(op, "key_batch")) {
+        json_object *codes = get(q, "codes");
+        if (barrier_pending || !json_object_is_type(codes, json_type_array) ||
+            json_object_array_length(codes) == 0 || json_object_array_length(codes) > 64)
+            return error("expected 1 to 64 keycodes with no pending barrier");
+        for (size_t i = 0; i < json_object_array_length(codes); i++) {
+            json_object *code = json_object_array_get_idx(codes, i);
+            if (!json_object_is_type(code, json_type_int) ||
+                !text_keycode(json_object_get_int64(code)))
+                return error("invalid text keycode");
+        }
+        for (size_t i = 0; i < json_object_array_length(codes); i++) {
+            uint32_t code = json_object_get_int(json_object_array_get_idx(codes, i));
+            zwp_virtual_keyboard_v1_key(keyboard, now_ms(), code, 1);
+            zwp_virtual_keyboard_v1_key(keyboard, now_ms(), code, 0);
+        }
+        return start_barrier(epoch);
+    }
     if (!strcmp(op, "activate") || !strcmp(op, "maximize") || !strcmp(op, "minimize")) {
         struct window *w = windows;
         while (w && (w->id != num(q, "id") || !w->proxy))

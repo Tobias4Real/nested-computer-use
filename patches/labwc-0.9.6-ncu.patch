@@ -33,14 +33,14 @@ index 67c0d3d..277874b 100644
  	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
 diff --git a/protocols/ncu-control-v1.xml b/protocols/ncu-control-v1.xml
 new file mode 100644
-index 0000000..08a0753
+index 0000000..e88ba1c
 --- /dev/null
 +++ b/protocols/ncu-control-v1.xml
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,32 @@
 +<?xml version="1.0" encoding="UTF-8"?>
 +<protocol name="ncu_control_v1">
 +  <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
-+  <interface name="ncu_control_v1" version="1">
++  <interface name="ncu_control_v1" version="2">
 +    <description summary="Private nested session input lease">
 +      Available only to the client created from LABWC_NCU_FD. Mode 0 is manual,
 +      1 is agent. Every transition revokes arm and increments epoch. A client
@@ -54,6 +54,19 @@ index 0000000..08a0753
 +    <request name="resize"><arg name="width" type="uint"/><arg name="height" type="uint"/><arg name="scale" type="uint"/></request>
 +    <event name="state"><arg name="mode" type="uint"/><arg name="epoch" type="uint"/></event>
 +    <event name="armed"><arg name="epoch" type="uint"/><arg name="accepted" type="uint"/></event>
++    <request name="read_barrier" since="2">
++      <description summary="Wait for the focused XDG client to read a ping">
++        Pins the keyboard focus for this arm lease. A unique XDG ping follows
++        preceding input; the matching pong completes the barrier. This proves
++        client responsiveness, not application text insertion. Only one barrier
++        may be pending. The compositor enforces a 1000 ms deadline.
++      </description>
++      <arg name="epoch" type="uint"/><arg name="cookie" type="uint"/>
++    </request>
++    <event name="barrier_done" since="2">
++      <arg name="cookie" type="uint"/>
++      <arg name="status" type="uint" summary="0 read, 1 revoked, 2 unsupported focus, 3 timeout, 4 focus lost, 5 busy"/>
++    </event>
 +  </interface>
 +</protocol>
 diff --git a/src/input/cursor.c b/src/input/cursor.c
@@ -234,15 +247,17 @@ index a9afdc4..6c6ba48 100644
    'snap-constraints.c',
 diff --git a/src/ncu.c b/src/ncu.c
 new file mode 100644
-index 0000000..2b4894e
+index 0000000..f46167e
 --- /dev/null
 +++ b/src/ncu.c
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,260 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Opt-in, private-FD input ownership for a nested labwc session. */
 +#define _POSIX_C_SOURCE 200809L
 +#include <stdlib.h>
 +#include <stdio.h>
++#include <string.h>
++#include <wlr/types/wlr_xdg_shell.h>
 +#include <wlr/backend/wayland.h>
 +#include <wlr/types/wlr_seat.h>
 +#include <unistd.h>
@@ -266,11 +281,83 @@ index 0000000..2b4894e
 +static struct wl_listener owner_destroy;
 +static bool enabled, agent_mode, armed, resetting;
 +static uint32_t epoch = 1;
++static struct wlr_surface *text_focus;
++static struct wl_listener text_focus_destroy;
++static struct wl_resource *ping_resource;
++static struct wl_event_source *ping_deadline;
++static uint32_t ping_serial, barrier_cookie;
++
++static void finish_barrier(uint32_t status) {
++	if (!ping_resource) { return; }
++	ping_resource = NULL;
++	if (ping_deadline) { wl_event_source_remove(ping_deadline); ping_deadline = NULL; }
++	if (control) { ncu_control_v1_send_barrier_done(control, barrier_cookie, status); }
++}
++static void clear_text_focus(void) {
++	finish_barrier(1);
++	if (text_focus) { wl_list_remove(&text_focus_destroy.link); text_focus = NULL; }
++}
++static void text_focus_gone(struct wl_listener *listener, void *data) {
++	armed = false;
++	finish_barrier(4);
++	clear_text_focus();
++}
++static int barrier_timeout(void *data) {
++	armed = false;
++	finish_barrier(3);
++	return 0;
++}
++static void observe_pong(void *data, enum wl_protocol_logger_type direction,
++		const struct wl_protocol_logger_message *message) {
++	/* Observe only our exact resource/serial, without taking over wlroots' own
++	 * liveness ping state. A pong proves reading, not application insertion. */
++	if (ping_resource && direction == WL_PROTOCOL_LOGGER_REQUEST
++			&& message->resource == ping_resource
++			&& !strcmp(message->message->name, "pong")
++			&& message->arguments_count == 1
++			&& message->arguments[0].u == ping_serial) {
++		bool valid = agent_mode && armed
++			&& srv->seat.seat->keyboard_state.focused_surface == text_focus;
++		finish_barrier(valid ? 0 : 4);
++		if (!valid) { armed = false; }
++	}
++}
++static void read_barrier_req(struct wl_client *client, struct wl_resource *r,
++		uint32_t requested_epoch, uint32_t cookie) {
++	uint32_t failure = 0;
++	struct wlr_surface *focus = srv->seat.seat->keyboard_state.focused_surface;
++	struct wlr_xdg_surface *xdg = focus
++		? wlr_xdg_surface_try_from_wlr_surface(wlr_surface_get_root_surface(focus)) : NULL;
++	if (!agent_mode || !armed || requested_epoch != epoch) { failure = 1; }
++	else if (ping_resource) { failure = 5; }
++	else if (text_focus && focus != text_focus) { failure = 4; }
++	else if (!xdg) { failure = 2; }
++	if (failure) { ncu_control_v1_send_barrier_done(r, cookie, failure); return; }
++	if (!text_focus) {
++		text_focus = focus;
++		text_focus_destroy.notify = text_focus_gone;
++		wl_resource_add_destroy_listener(focus->resource, &text_focus_destroy);
++	}
++	barrier_cookie = cookie;
++	ping_resource = xdg->client->resource;
++	ping_serial = wl_display_next_serial(srv->wl_display);
++	ping_deadline = wl_event_loop_add_timer(wl_display_get_event_loop(srv->wl_display),
++		barrier_timeout, NULL);
++	if (!ping_deadline || wl_event_source_timer_update(ping_deadline, 1000) < 0) {
++		armed = false;
++		finish_barrier(3);
++		return;
++	}
++	xdg_wm_base_send_ping(ping_resource, ping_serial);
++	wl_client_flush(xdg->client->client);
++}
 +
 +bool ncu_enabled(void) { return enabled; }
 +bool ncu_client(const struct wl_client *client) { return client == owner; }
 +bool ncu_input(bool agent) {
-+	return !enabled || (!resetting && (agent ? agent_mode && armed : !agent_mode));
++	return !enabled || (!resetting && (agent ? agent_mode && armed
++		&& (!text_focus || srv->seat.seat->keyboard_state.focused_surface == text_focus)
++		: !agent_mode));
 +}
 +bool ncu_pointer(struct wlr_pointer *pointer) {
 +	if (!enabled) { return true; }
@@ -299,6 +386,7 @@ index 0000000..2b4894e
 +static void change_mode(bool mode) {
 +	/* Revoke before releasing state; no callbacks may inject while resetting. */
 +	armed = false;
++	clear_text_focus();
 +	resetting = true;
 +	++epoch;
 +	struct seat *seat = &srv->seat;
@@ -367,10 +455,14 @@ index 0000000..2b4894e
 +	if (mode <= 1) { change_mode(mode); }
 +}
 +static void arm_req(struct wl_client *c, struct wl_resource *r, uint32_t requested) {
++	clear_text_focus();
 +	armed = agent_mode && requested == epoch;
 +	ncu_control_v1_send_armed(r, epoch, armed);
 +}
-+static void disarm_req(struct wl_client *c, struct wl_resource *r) { armed = false; }
++static void disarm_req(struct wl_client *c, struct wl_resource *r) {
++	armed = false;
++	clear_text_focus();
++}
 +static void resize_req(struct wl_client *c, struct wl_resource *r,
 +		uint32_t width, uint32_t height, uint32_t scale) {
 +	if (width < 320 || width > 7680 || height < 240 || height > 4320 || scale < 1 || scale > 3) { return; }
@@ -386,6 +478,7 @@ index 0000000..2b4894e
 +}
 +static const struct ncu_control_v1_interface impl = {
 +	.destroy = destroy_req, .set_mode = mode_req, .arm = arm_req, .disarm = disarm_req, .resize = resize_req,
++	.read_barrier = read_barrier_req,
 +};
 +static void control_destroy(struct wl_resource *r) {
 +	control = NULL;
@@ -393,7 +486,7 @@ index 0000000..2b4894e
 +}
 +static void bind_control(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
 +	if (client != owner || control) { wl_client_post_implementation_error(client, "private NCU control"); return; }
-+	control = wl_resource_create(client, &ncu_control_v1_interface, 1, id);
++	control = wl_resource_create(client, &ncu_control_v1_interface, version, id);
 +	wl_resource_set_implementation(control, &impl, NULL, control_destroy);
 +	ncu_control_v1_send_state(control, agent_mode, epoch);
 +}
@@ -414,7 +507,8 @@ index 0000000..2b4894e
 +	if (!owner) { abort(); }
 +	owner_destroy.notify = disconnect_owner;
 +	wl_client_add_destroy_listener(owner, &owner_destroy);
-+	if (!wl_global_create(server->wl_display, &ncu_control_v1_interface, 1, NULL, bind_control)) { abort(); }
++	if (!wl_global_create(server->wl_display, &ncu_control_v1_interface, 2, NULL, bind_control)) { abort(); }
++	if (!wl_display_add_protocol_logger(server->wl_display, observe_pong, NULL)) { abort(); }
 +	unsetenv("LABWC_NCU_FD");
 +}
 diff --git a/src/seat.c b/src/seat.c

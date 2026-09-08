@@ -1,13 +1,169 @@
 import json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest.mock import patch, MagicMock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 from schemas import BY_NAME, validate
-from ncu import read_session
+from ncu import read_session, request, MAX_REQUEST_BYTES, TOOL_CALL_TIMEOUT_SEC
+from bridge import Bridge, TEXT_KEYCODES
 
 
 class Isolation(unittest.TestCase):
+    def test_input_length_boundaries(self):
+        for name, field, limit in (
+            ("type_text", "text", 128000),
+            ("press_key", "key", 128),
+        ):
+            for char in ("a", "\U0001f600"):
+                with self.subTest(name=name, char=char):
+                    schema = BY_NAME[name]["inputSchema"]
+                    validate(schema, {"app": "a", field: char * limit})
+                    with self.assertRaisesRegex(
+                        ValueError, f"arguments.{field}: too long"
+                    ):
+                        validate(schema, {"app": "a", field: char * (limit + 1)})
+
+    def test_large_unicode_request_and_timeout(self):
+        payload = dict(
+            op="call",
+            name="type_text",
+            arguments=dict(app="a", text="\U0001f600" * 128000),
+        )
+        connection = MagicMock()
+        connection.makefile.return_value.readline.return_value = b"{}\n"
+        with patch(
+            "ncu.read_session", return_value=dict(bridge_socket="/unused")
+        ), patch("ncu.socket.socket") as socket_factory:
+            socket_factory.return_value.__enter__.return_value = connection
+            self.assertEqual(request("/unused", payload), {})
+            wire = connection.sendall.call_args.args[0]
+            self.assertLess(len(wire), MAX_REQUEST_BYTES)
+            self.assertEqual(json.loads(wire), payload)
+            connection.settimeout.assert_called_with(TOOL_CALL_TIMEOUT_SEC)
+            request(
+                "/unused",
+                dict(
+                    op="call", name="press_key", arguments=dict(app="a", key="Return")
+                ),
+            )
+            connection.settimeout.assert_called_with(TOOL_CALL_TIMEOUT_SEC)
+            request("/unused", dict(op="status"))
+            connection.settimeout.assert_called_with(40)
+
+    def test_full_length_typing_remains_chunked(self):
+        import re
+
+        bridge = Bridge(ROOT, {}, None)
+        received = []
+        symbols = []
+        pending = False
+        batches = 0
+
+        def emit(op, epoch, **args):
+            nonlocal symbols, pending, batches
+            self.assertEqual(epoch, 7)
+            if op == "barrier_poll":
+                self.assertTrue(pending)
+                pending = False
+                return {}
+            self.assertFalse(pending, "Must acknowledge a batch before sending more")
+            if op == "keymap":
+                symbols = {
+                    int(code): chr(int(n, 16))
+                    for code, n in re.findall(
+                        r"key <K(\d+)> \{ \[ U([0-9A-F]+) \]", args.get("text", "")
+                    )
+                }
+                self.assertLessEqual(len(symbols), len(TEXT_KEYCODES))
+                self.assertTrue(set(symbols) <= set(TEXT_KEYCODES))
+            elif op == "key_batch":
+                self.assertGreater(len(args["codes"]), 0)
+                self.assertLessEqual(len(args["codes"]), 64)
+                received.extend(symbols[n] for n in args["codes"])
+                batches += 1
+            if op in ("read_barrier", "key_batch"):
+                pending = True
+                return {"pending": True}
+            return {}
+
+        bridge.emit = emit
+        # More symbols than safe positions forces keymap changes and partial batches.
+        text = ("".join(chr(0x1F300 + i) for i in range(513)) * 250)[:128000]
+        with patch(
+            "bridge.time.sleep", side_effect=AssertionError("No per-character sleeps")
+        ):
+            result = bridge.type_text(text, 7)
+        self.assertEqual("".join(received), text)
+        self.assertEqual(result["characters_sent"], 128000)
+        self.assertEqual(result["batches"], batches)
+        self.assertFalse(bridge.keys)
+
+    def test_text_avoids_physical_control_keys(self):
+        import re
+
+        printable = set(TEXT_KEYCODES)
+        controls = {1, 14, 15, 28, 29, 42, 54, 56, 58, 97, 100, 125, 126}
+        self.assertFalse(printable & controls)
+        self.assertEqual(len(printable), len(TEXT_KEYCODES))
+        bridge = Bridge(ROOT, {}, None)
+        maps = []
+        bridge.emit = lambda op, epoch, **args: (
+            (maps.append(args["text"]) or {})
+            if op == "keymap" and "text" in args
+            else {}
+        )
+        bridge.type_text("https://www.youtube.com/@DoshDoshington/videos\r\n\t", 7)
+        definitions = re.findall(r"key <K(\d+)> \{ \[ ([^ ]+) \]", maps[0])
+        symbols = dict(definitions)
+        self.assertEqual(
+            len(definitions), len(symbols), "No duplicate physical definitions"
+        )
+        for code, symbol in symbols.items():
+            if symbol == "Return":
+                self.assertEqual(int(code), 28)
+            elif symbol == "Tab":
+                self.assertEqual(int(code), 15)
+            else:
+                self.assertIn(int(code), printable)
+        self.assertEqual(symbols["28"], "Return")
+        self.assertEqual(symbols["15"], "Tab")
+
+    def test_typing_stops_at_failed_barrier(self):
+        bridge = Bridge(ROOT, {}, None)
+        sent = 0
+
+        def emit(op, epoch, **args):
+            nonlocal sent
+            if op == "key_batch":
+                sent += len(args["codes"])
+                return {"pending": True}
+            if op == "barrier_poll":
+                raise RuntimeError("ownership revoked")
+            return {}
+
+        bridge.emit = emit
+        with self.assertRaisesRegex(RuntimeError, "ownership revoked"):
+            bridge.type_text("a" * 128000, 7)
+        self.assertEqual(sent, 64)
+
+    def test_typing_deadline_and_preflight(self):
+        bridge = Bridge(ROOT, {}, None)
+        bridge.emit = MagicMock(return_value={"pending": True})
+        with patch("bridge.time.monotonic", side_effect=[0, 0, 121]):
+            with self.assertRaisesRegex(RuntimeError, "exceeded 120 seconds"):
+                bridge.type_text("abc", 7)
+        self.assertEqual(bridge.emit.call_count, 1)
+        bridge.emit.reset_mock()
+        for text in ("good\x00", "good\ud800"):
+            with self.assertRaisesRegex(ValueError, "Unsupported control"):
+                bridge.type_text(text, 7)
+        bridge.emit.assert_not_called()
+        with patch("bridge.time.monotonic", return_value=121):
+            with self.assertRaisesRegex(RuntimeError, "exceeded 120 seconds"):
+                bridge.type_text("queued", 7, deadline=120)
+        bridge.emit.assert_not_called()
+
     def test_no_host_socket_fallback(self):
         e = os.environ.copy()
         e.pop("NCU_WAYLAND_FD", None)
