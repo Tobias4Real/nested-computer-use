@@ -50,11 +50,36 @@ session=$(./ncu start --backend headless --preview --width 1280 --height 800)
 ./ncu launch --session "$session" -- blender --factory-startup
 ```
 
-This explicitly creates a new headless render session and a local GTK view-only
-preview. Closing, covering or minimizing that preview does not stop rendering.
-The preview has no input-forwarding code. Its pause button selects manual mode,
-but manual mouse/keyboard interaction is available only through the native
-nested backend. There is no automatic backend/session switch after a failure.
+This creates a headless render session and an interactive GTK 4 preview. The
+viewer captures into a reusable three-buffer pool and imports DMA-BUF textures
+on compatible GPUs. It falls back to raw shared memory if GPU sharing is
+unavailable. Live viewing uses no PNG files, base64, image decoding or polling
+sleep: capture completion and the host window's frame clock drive updates. A
+pending damage capture waits for changes, and the next capture waits for a free
+buffer. There is no frame backlog. Agent observations still use PNG images.
+
+Click **Take control** or press **F12** in the viewer to cancel agent actions and
+use the mouse and keyboard. **Return to agent** / F12 releases manual input and
+resumes agent access. Focus loss releases held input and pauses manual forwarding;
+click Take control again to continue. Middle-button drags use host pointer locking
+when available, allowing continuous Blender orbit/pan. Keyboard layouts come from
+GTK's host Wayland keyboard map. Clipboard transfer, IME composition and touch/tablet
+forwarding are not implemented; host-reserved shortcuts remain host shortcuts.
+
+The preview has its own Wayland connection, independent of serialized agent RPCs.
+Closing, covering or minimizing it does not stop headless application rendering.
+Only one preview can connect to a session at a time. Rebuild and start a new
+session to use this feature with an older checkout's sessions. There is no automatic
+backend/session switch after a failure.
+
+```bash
+./ncu preview --session "$session" --fullscreen
+./ncu preview --session "$session" --shm  # Force raw shared-memory rendering
+```
+
+Building the viewer requires GTK 4.14 or later and GBM development packages.
+The Fedora dependency script installs both. Set `NCU_PREVIEW_STATS` to a file path
+to record frame count, buffer allocations and transport for diagnostics.
 
 Both backends request GLES2 on `/dev/dri/renderD128`. Set `NCU_RENDER_NODE` before
 starting if your GPU uses another node. Inspect `labwc.log` for the actual GL
@@ -134,8 +159,8 @@ keyboard events and may trigger application actions. High per-key application
 cost can still make large inputs exceed the deadline.
 
 Run `./scripts/build.sh`, start a new session, and reconnect the MCP client to
-load the code and schemas. The helper requires the rebuilt compositor's NCU
-control interface v2. Generated/example MCP configurations allow 150 seconds per
+load the code and schemas. The helper requires NCU control interface v2 or later; the interactive preview
+requires v3. Generated/example MCP configurations allow 150 seconds per
 tool call; update existing configurations to `tool_timeout_sec = 150` (larger
 existing values also work). Local tool-call connections allow 140 seconds,
 leaving headroom around the internal deadline for cleanup and observation.
@@ -156,11 +181,13 @@ timings, timeout behavior, and acknowledgement limits.
   drag motion accounts for scale and supports Blender pointer locks.
 - Actions serialize across MCP clients. Their enqueue epoch is retained through
   queues. Compositor-side arming is revoked on every ownership transition.
-  Physical F12 in the native window toggles ownership and is consumed. The title
+  F12 in the native window or GTK preview toggles ownership and is consumed. The title
   shows the session and current mode. Agent mode filters host keyboard, pointer
   and gestures; touch/tablet devices are not attached in this opt-in mode.
-- The control, capture and virtual input globals are restricted to a single
-  Wayland client created from an inherited socketpair FD. Ordinary applications
+- The control, capture and virtual input globals are restricted to a Wayland agent client created from an inherited socketpair FD and one
+  UID-authenticated preview connection on the private runtime socket. Each has
+  a separate input lease: agent input requires agent mode, preview input requires
+  manual mode. Ordinary applications
   on the public session socket cannot bind them. The local Unix control service
   is UID-restricted and is intended for trusted local clients. It is not a
   security boundary against malicious programs already running as your UID.

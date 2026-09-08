@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="ncu_control_v1">
   <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
-  <interface name="ncu_control_v1" version="2">
+  <interface name="ncu_control_v1" version="3">
     <description summary="Private nested session input lease">
-      Available only to the client created from LABWC_NCU_FD. Mode 0 is manual,
+      Available to the inherited agent connection and one UID-authenticated preview.
+      Mode 0 is manual,
       1 is agent. Every transition revokes arm and increments epoch. A client
-      must arm the current epoch before input. Disconnect forces manual mode.
+      must arm the current epoch before input. Agent input requires mode 1;
+      preview input requires mode 0. Preview disarm/disconnect releases its input. Disconnect forces manual mode.
       F12 from a physical keyboard toggles ownership; it is never forwarded.
     </description>
     <request name="destroy" type="destructor"/>
@@ -28,5 +30,6 @@
       <arg name="cookie" type="uint"/>
       <arg name="status" type="uint" summary="0 read, 1 revoked, 2 unsupported focus, 3 timeout, 4 focus lost, 5 busy"/>
     </event>
+    <event name="role" since="3"><arg name="preview" type="uint" summary="0 agent, 1 preview"/></event>
   </interface>
 </protocol>

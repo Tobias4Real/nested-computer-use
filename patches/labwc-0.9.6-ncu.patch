@@ -1,9 +1,9 @@
 diff --git a/include/ncu.h b/include/ncu.h
 new file mode 100644
-index 0000000..82345eb
+index 0000000..539c6b5
 --- /dev/null
 +++ b/include/ncu.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,17 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef LABWC_NCU_H
 +#define LABWC_NCU_H
@@ -12,11 +12,13 @@ index 0000000..82345eb
 +struct server;
 +struct wl_client;
 +struct wlr_pointer;
++struct wlr_input_device;
 +bool ncu_enabled(void);
 +bool ncu_client(const struct wl_client *client);
 +bool ncu_input(bool agent);
 +bool ncu_pointer(struct wlr_pointer *pointer);
-+bool ncu_key(bool agent, uint32_t key, uint32_t state);
++bool ncu_keyboard(struct wlr_input_device *device);
++bool ncu_key(struct wlr_input_device *device, uint32_t key, uint32_t state);
 +void ncu_init(struct server *server);
 +#endif
 diff --git a/protocols/meson.build b/protocols/meson.build
@@ -33,18 +35,20 @@ index 67c0d3d..277874b 100644
  	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
 diff --git a/protocols/ncu-control-v1.xml b/protocols/ncu-control-v1.xml
 new file mode 100644
-index 0000000..e88ba1c
+index 0000000..c04a9f0
 --- /dev/null
 +++ b/protocols/ncu-control-v1.xml
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,35 @@
 +<?xml version="1.0" encoding="UTF-8"?>
 +<protocol name="ncu_control_v1">
 +  <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
-+  <interface name="ncu_control_v1" version="2">
++  <interface name="ncu_control_v1" version="3">
 +    <description summary="Private nested session input lease">
-+      Available only to the client created from LABWC_NCU_FD. Mode 0 is manual,
++      Available to the inherited agent connection and one UID-authenticated preview.
++      Mode 0 is manual,
 +      1 is agent. Every transition revokes arm and increments epoch. A client
-+      must arm the current epoch before input. Disconnect forces manual mode.
++      must arm the current epoch before input. Agent input requires mode 1;
++      preview input requires mode 0. Preview disarm/disconnect releases its input. Disconnect forces manual mode.
 +      F12 from a physical keyboard toggles ownership; it is never forwarded.
 +    </description>
 +    <request name="destroy" type="destructor"/>
@@ -67,6 +71,7 @@ index 0000000..e88ba1c
 +      <arg name="cookie" type="uint"/>
 +      <arg name="status" type="uint" summary="0 read, 1 revoked, 2 unsupported focus, 3 timeout, 4 focus lost, 5 busy"/>
 +    </event>
++    <event name="role" since="3"><arg name="preview" type="uint" summary="0 agent, 1 preview"/></event>
 +  </interface>
 +</protocol>
 diff --git a/src/input/cursor.c b/src/input/cursor.c
@@ -190,7 +195,7 @@ index b40da82..3dc15fb 100644
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
 diff --git a/src/input/keyboard.c b/src/input/keyboard.c
-index 0171dcd..791dd13 100644
+index 0171dcd..d7ecd32 100644
 --- a/src/input/keyboard.c
 +++ b/src/input/keyboard.c
 @@ -16,6 +16,7 @@
@@ -213,7 +218,7 @@ index 0171dcd..791dd13 100644
  		}
  		struct keyboard *kb = wl_container_of(input, kb, base);
 -		if (kb->is_virtual) {
-+		if (kb->is_virtual && ncu_input(true)) {
++		if (kb->is_virtual && ncu_keyboard(kb->base.wlr_input_device)) {
  			modifiers |= wlr_keyboard_get_modifiers(kb->wlr_keyboard);
  		}
  	}
@@ -221,7 +226,7 @@ index 0171dcd..791dd13 100644
  	struct seat *seat = keyboard->base.seat;
  	struct server *server = seat->server;
  	struct wlr_keyboard *wlr_keyboard = keyboard->wlr_keyboard;
-+	if (!ncu_input(keyboard->is_virtual)) { return; }
++	if (!ncu_keyboard(keyboard->base.wlr_input_device)) { return; }
  
  	if (server->input_mode == LAB_INPUT_STATE_MOVE) {
  		/* Any change to the modifier state re-enable region snap */
@@ -229,7 +234,7 @@ index 0171dcd..791dd13 100644
  	struct keyboard *keyboard = wl_container_of(listener, keyboard, key);
  	struct seat *seat = keyboard->base.seat;
  	struct wlr_keyboard_key_event *event = data;
-+	if (!ncu_key(keyboard->is_virtual, event->keycode, event->state)) { return; }
++	if (!ncu_key(keyboard->base.wlr_input_device, event->keycode, event->state)) { return; }
  	struct wlr_seat *wlr_seat = seat->seat;
  	idle_manager_notify_activity(seat->seat);
  
@@ -247,14 +252,17 @@ index a9afdc4..6c6ba48 100644
    'snap-constraints.c',
 diff --git a/src/ncu.c b/src/ncu.c
 new file mode 100644
-index 0000000..f46167e
+index 0000000..1f03b4c
 --- /dev/null
 +++ b/src/ncu.c
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,324 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Opt-in, private-FD input ownership for a nested labwc session. */
-+#define _POSIX_C_SOURCE 200809L
++#define _GNU_SOURCE
 +#include <stdlib.h>
++#include <errno.h>
++#include <sys/socket.h>
++#include <wlr/types/wlr_virtual_keyboard_v1.h>
 +#include <stdio.h>
 +#include <string.h>
 +#include <wlr/types/wlr_xdg_shell.h>
@@ -276,7 +284,10 @@ index 0000000..f46167e
 +#include "ncu-control-v1-protocol.h"
 +
 +static struct server *srv;
-+static struct wl_client *owner;
++static struct wl_client *owner, *preview;
++static struct wl_resource *preview_control;
++static struct wl_listener preview_destroy;
++static bool preview_armed;
 +static struct wl_resource *control;
 +static struct wl_listener owner_destroy;
 +static bool enabled, agent_mode, armed, resetting;
@@ -328,7 +339,7 @@ index 0000000..f46167e
 +	struct wlr_surface *focus = srv->seat.seat->keyboard_state.focused_surface;
 +	struct wlr_xdg_surface *xdg = focus
 +		? wlr_xdg_surface_try_from_wlr_surface(wlr_surface_get_root_surface(focus)) : NULL;
-+	if (!agent_mode || !armed || requested_epoch != epoch) { failure = 1; }
++	if (client != owner || !agent_mode || !armed || requested_epoch != epoch) { failure = 1; }
 +	else if (ping_resource) { failure = 5; }
 +	else if (text_focus && focus != text_focus) { failure = 4; }
 +	else if (!xdg) { failure = 2; }
@@ -353,18 +364,27 @@ index 0000000..f46167e
 +}
 +
 +bool ncu_enabled(void) { return enabled; }
-+bool ncu_client(const struct wl_client *client) { return client == owner; }
++bool ncu_client(const struct wl_client *client) { return client == owner || client == preview; }
 +bool ncu_input(bool agent) {
 +	return !enabled || (!resetting && (agent ? agent_mode && armed
 +		&& (!text_focus || srv->seat.seat->keyboard_state.focused_surface == text_focus)
-+		: !agent_mode));
++		: !agent_mode && !preview_armed));
++}
++static bool client_input(struct wl_client *client) {
++	if (client == preview) { return !resetting && !agent_mode && preview_armed; }
++	return client == owner && ncu_input(true);
++}
++bool ncu_keyboard(struct wlr_input_device *device) {
++	if (!enabled) { return true; }
++	struct wlr_virtual_keyboard_v1 *vk = wlr_input_device_get_virtual_keyboard(device);
++	return vk ? client_input(wl_resource_get_client(vk->resource)) : ncu_input(false);
 +}
 +bool ncu_pointer(struct wlr_pointer *pointer) {
 +	if (!enabled) { return true; }
 +	struct wlr_virtual_pointer_v1 *vp;
 +	wl_list_for_each(vp, &srv->seat.virtual_pointer->virtual_pointers, link) {
 +		if (&vp->pointer == pointer) {
-+			return ncu_client(wl_resource_get_client(vp->resource)) && ncu_input(true);
++			return client_input(wl_resource_get_client(vp->resource));
 +		}
 +	}
 +	return ncu_input(false);
@@ -385,7 +405,7 @@ index 0000000..f46167e
 +
 +static void change_mode(bool mode) {
 +	/* Revoke before releasing state; no callbacks may inject while resetting. */
-+	armed = false;
++	armed = preview_armed = false;
 +	clear_text_focus();
 +	resetting = true;
 +	++epoch;
@@ -438,9 +458,11 @@ index 0000000..f46167e
 +	}
 +	resetting = false;
 +	if (control) { ncu_control_v1_send_state(control, agent_mode, epoch); }
++	if (preview_control) { ncu_control_v1_send_state(preview_control, agent_mode, epoch); }
 +}
 +
-+bool ncu_key(bool agent, uint32_t key, uint32_t state) {
++bool ncu_key(struct wlr_input_device *device, uint32_t key, uint32_t state) {
++	bool agent = wlr_input_device_get_virtual_keyboard(device) != NULL;
 +	if (!enabled) { return true; }
 +	if (!agent && key == KEY_F12) {
 +		if (!resetting && state == WL_KEYBOARD_KEY_STATE_PRESSED) {
@@ -448,24 +470,35 @@ index 0000000..f46167e
 +		}
 +		return false;
 +	}
-+	return ncu_input(agent);
++	return ncu_keyboard(device);
 +}
 +static void destroy_req(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
 +static void mode_req(struct wl_client *c, struct wl_resource *r, uint32_t mode) {
 +	if (mode <= 1) { change_mode(mode); }
 +}
 +static void arm_req(struct wl_client *c, struct wl_resource *r, uint32_t requested) {
++	if (c == preview) {
++		preview_armed = !agent_mode && requested == epoch;
++		ncu_control_v1_send_armed(r, epoch, preview_armed);
++		return;
++	}
 +	clear_text_focus();
 +	armed = agent_mode && requested == epoch;
 +	ncu_control_v1_send_armed(r, epoch, armed);
 +}
 +static void disarm_req(struct wl_client *c, struct wl_resource *r) {
++	if (c == preview) {
++		if (preview_armed) { change_mode(false); }
++		return;
++	}
 +	armed = false;
 +	clear_text_focus();
 +}
 +static void resize_req(struct wl_client *c, struct wl_resource *r,
 +		uint32_t width, uint32_t height, uint32_t scale) {
++	if (c != owner) { return; }
 +	if (width < 320 || width > 7680 || height < 240 || height > 4320 || scale < 1 || scale > 3) { return; }
++	change_mode(agent_mode);
 +	struct output *out;
 +	wl_list_for_each(out, &srv->outputs, link) {
 +		wlr_output_state_set_custom_mode(&out->pending, width, height, 0);
@@ -481,14 +514,43 @@ index 0000000..f46167e
 +	.read_barrier = read_barrier_req,
 +};
 +static void control_destroy(struct wl_resource *r) {
-+	control = NULL;
-+	change_mode(false);
++	if (r == preview_control) {
++		preview_control = NULL;
++		if (preview_armed) { change_mode(false); }
++	} else {
++		control = NULL;
++		change_mode(false);
++	}
 +}
 +static void bind_control(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
-+	if (client != owner || control) { wl_client_post_implementation_error(client, "private NCU control"); return; }
-+	control = wl_resource_create(client, &ncu_control_v1_interface, version, id);
-+	wl_resource_set_implementation(control, &impl, NULL, control_destroy);
-+	ncu_control_v1_send_state(control, agent_mode, epoch);
++	struct wl_resource **target = client == preview ? &preview_control : &control;
++	if (!ncu_client(client) || *target) {
++		wl_client_post_implementation_error(client, "private NCU control"); return;
++	}
++	*target = wl_resource_create(client, &ncu_control_v1_interface, version, id);
++	wl_resource_set_implementation(*target, &impl, NULL, control_destroy);
++	ncu_control_v1_send_state(*target, agent_mode, epoch);
++	if (version >= 3) { ncu_control_v1_send_role(*target, client == preview ? 1 : 0); }
++}
++static void disconnect_preview(struct wl_listener *l, void *data) {
++	preview = NULL;
++	if (preview_armed) { change_mode(false); }
++	wl_list_remove(&preview_destroy.link);
++}
++static int accept_preview(int fd, uint32_t mask, void *data) {
++	int client_fd = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
++	if (client_fd < 0) { return 0; }
++	struct ucred cred;
++	socklen_t size = sizeof(cred);
++	/* The mode-0700 runtime and UID check match the trusted local bridge.
++	 * One viewer at a time, so only one manual input lease can exist. */
++	if (preview || getsockopt(client_fd, SOL_SOCKET, SO_PEERCRED, &cred, &size)
++			|| cred.uid != getuid()) { close(client_fd); return 0; }
++	preview = wl_client_create(srv->wl_display, client_fd);
++	if (!preview) { close(client_fd); return 0; }
++	preview_destroy.notify = disconnect_preview;
++	wl_client_add_destroy_listener(preview, &preview_destroy);
++	return 0;
 +}
 +static void disconnect_owner(struct wl_listener *l, void *data) {
 +	owner = NULL;
@@ -507,8 +569,15 @@ index 0000000..f46167e
 +	if (!owner) { abort(); }
 +	owner_destroy.notify = disconnect_owner;
 +	wl_client_add_destroy_listener(owner, &owner_destroy);
-+	if (!wl_global_create(server->wl_display, &ncu_control_v1_interface, 2, NULL, bind_control)) { abort(); }
++	if (!wl_global_create(server->wl_display, &ncu_control_v1_interface, 3, NULL, bind_control)) { abort(); }
 +	if (!wl_display_add_protocol_logger(server->wl_display, observe_pong, NULL)) { abort(); }
++	const char *preview_fd = getenv("LABWC_NCU_PREVIEW_FD");
++	if (preview_fd) {
++		long pfd = strtol(preview_fd, &end, 10);
++		if (*end || pfd < 3 || !wl_event_loop_add_fd(wl_display_get_event_loop(server->wl_display),
++				pfd, WL_EVENT_READABLE, accept_preview, NULL)) { abort(); }
++		unsetenv("LABWC_NCU_PREVIEW_FD");
++	}
 +	unsetenv("LABWC_NCU_FD");
 +}
 diff --git a/src/seat.c b/src/seat.c

@@ -25,11 +25,12 @@ from the latest observation; an action invalidates the previous references.
 Manual takeover rejects agent actions and releases held input. Do not resume
 agent ownership on your own after a person takes over. F12 in the native nested
 window toggles ownership; local preview buttons and `ncu mode` provide explicit
-controls. The headless preview is view-only, so its takeover button pauses input
-without turning the preview into an interactive desktop.
+controls. The headless preview streams GPU/shared-memory buffers. Take control
+grants the user manual mouse/keyboard access and rejects agent input; focus loss
+releases manual input. Return to agent explicitly resumes agent access.
 
 If native capture times out while the preview is hidden, use an explicitly
-launched headless session with its local view-only preview. Switching backends
+launched headless session with its local interactive preview. Switching backends
 requires a new session; do not redirect an existing manifest. On a bridge or
 compositor failure, report the error and restart an isolated session when the
 task authorizes it. Launch apps with `ncu launch --session ... -- COMMAND` to

@@ -66,7 +66,7 @@ try:
                 {
                     "tested": "MCP Blender navigation and all main session tests passed with the local GTK preview starting minimized",
                     "backend": "headless",
-                    "preview_forwards_input": False,
+                    "preview_forwards_input": True,
                 },
                 indent=2,
             )

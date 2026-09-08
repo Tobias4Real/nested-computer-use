@@ -8,3 +8,5 @@ for xml in protocols/*.xml; do
     wayland-scanner private-code "$xml" "build/protocols/$name.c"
 done
 cc -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Ibuild/protocols src/wayland.c build/protocols/*.c -o build/ncu-wayland $(pkg-config --cflags --libs wayland-client xkbcommon json-c libpng) -lm
+pkg-config --atleast-version=4.14 gtk4
+cc -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Ibuild/protocols src/preview.c build/protocols/*.c -o build/ncu-preview $(pkg-config --cflags --libs gtk4 wayland-client xkbcommon gbm libdrm) -lm

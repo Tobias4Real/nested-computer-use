@@ -187,6 +187,7 @@ def launch_app(session, command):
         "DISPLAY",
         "WAYLAND_SOCKET",
         "LABWC_NCU_FD",
+        "LABWC_NCU_PREVIEW_FD",
         "NCU_WAYLAND_FD",
         "AT_SPI_BUS_ADDRESS",
     ):
@@ -222,6 +223,7 @@ def serve(runtime, backend, width, height, host):
         "AT_SPI_BUS_ADDRESS",
         "DBUS_SESSION_BUS_ADDRESS",
         "LABWC_NCU_FD",
+        "LABWC_NCU_PREVIEW_FD",
         "NCU_WAYLAND_FD",
     ):
         private_env.pop(k, None)
@@ -247,6 +249,11 @@ def serve(runtime, backend, width, height, host):
     private_env["DBUS_SESSION_BUS_ADDRESS"] = address
     os.environ.update(private_env)
     pair = socket.socketpair()
+    preview_listener = socket.socket(socket.AF_UNIX)
+    preview_path = str(runtime / "preview.sock")
+    preview_listener.bind(preview_path)
+    preview_listener.listen(4)
+    preview_listener.setblocking(False)
     lab_env = private_env.copy()
     lab_env.update(
         WLR_BACKENDS=backend,
@@ -256,6 +263,7 @@ def serve(runtime, backend, width, height, host):
         WLR_RENDER_DRM_DEVICE=os.environ.get("NCU_RENDER_NODE", "/dev/dri/renderD128"),
         NCU_SESSION_ID=runtime.name,
         LABWC_NCU_FD=str(pair[0].fileno()),
+        LABWC_NCU_PREVIEW_FD=str(preview_listener.fileno()),
     )
     if backend == "wayland":
         lab_env["WAYLAND_DISPLAY"] = host
@@ -268,9 +276,10 @@ def serve(runtime, backend, width, height, host):
         stdin=subprocess.DEVNULL,
         stdout=log,
         stderr=log,
-        pass_fds=(pair[0].fileno(),),
+        pass_fds=(pair[0].fileno(), preview_listener.fileno()),
     )
     pair[0].close()
+    preview_listener.close()
     helper_env = private_env.copy()
     helper_env["NCU_WAYLAND_FD"] = str(pair[1].fileno())
     helper_env.pop("WAYLAND_DISPLAY", None)
@@ -349,6 +358,8 @@ def serve(runtime, backend, width, height, host):
         host_wayland_socket=host,
         wayland_socket=wl,
         bridge_socket=str(runtime / "bridge.sock"),
+        preview_socket=preview_path,
+        render_node=lab_env["WLR_RENDER_DRM_DEVICE"],
         supervisor_pid=os.getpid(),
         compositor_pid=compositor.pid,
         helper_pid=helper.pid,
@@ -397,17 +408,6 @@ def serve(runtime, backend, width, height, host):
                     )
                 elif op == "status":
                     r = bridge.metadata(bridge.status())
-                elif op == "preview":
-                    import base64
-
-                    # Unique file per reader so preview and MCP cannot replace each other's frame.
-                    path = runtime / f"preview-{uuid.uuid4().hex}.png"
-                    try:
-                        r = bridge.rpc("capture", path=str(path))
-                        r["image"] = base64.b64encode(path.read_bytes()).decode()
-                        r["mode"] = bridge.status()["mode"]
-                    finally:
-                        path.unlink(missing_ok=True)
                 elif op == "window":
                     if q.get("action") not in ("activate", "maximize", "minimize"):
                         raise ValueError("Unsupported window operation")
@@ -485,6 +485,10 @@ def main():
     ):
         s = sub.add_parser(name)
         s.add_argument("--session", required=True)
+        if name == "preview":
+            s.add_argument("--shm", action="store_true", help="Use raw shared-memory buffers instead of DMA-BUF")
+            s.add_argument("--fullscreen", action="store_true")
+            s.add_argument("--minimized", action="store_true")
         if name == "resize":
             s.add_argument("width", type=int)
             s.add_argument("height", type=int)
@@ -561,7 +565,8 @@ def main():
         stdio(a.session)
     elif a.cmd == "preview":
         os.execv(
-            "/usr/bin/python3", ["python3", str(ROOT / "src/preview.py"), a.session]
+            "/usr/bin/python3", ["python3", str(ROOT / "src/preview.py"), a.session,
+                *["--" + flag for flag in ("shm", "fullscreen", "minimized") if getattr(a, flag)]]
         )
     elif a.cmd == "stop":
         m = read_session(a.session)
