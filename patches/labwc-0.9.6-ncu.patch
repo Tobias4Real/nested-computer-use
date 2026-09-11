@@ -1,9 +1,9 @@
 diff --git a/include/ncu.h b/include/ncu.h
 new file mode 100644
-index 0000000..539c6b5
+index 0000000..8a3b38d
 --- /dev/null
 +++ b/include/ncu.h
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,18 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef LABWC_NCU_H
 +#define LABWC_NCU_H
@@ -20,6 +20,7 @@ index 0000000..539c6b5
 +bool ncu_keyboard(struct wlr_input_device *device);
 +bool ncu_key(struct wlr_input_device *device, uint32_t key, uint32_t state);
 +void ncu_init(struct server *server);
++void ncu_pointer_lock_changed(void);
 +#endif
 diff --git a/protocols/meson.build b/protocols/meson.build
 index 67c0d3d..277874b 100644
@@ -35,14 +36,14 @@ index 67c0d3d..277874b 100644
  	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
 diff --git a/protocols/ncu-control-v1.xml b/protocols/ncu-control-v1.xml
 new file mode 100644
-index 0000000..c04a9f0
+index 0000000..c7ccf2e
 --- /dev/null
 +++ b/protocols/ncu-control-v1.xml
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,50 @@
 +<?xml version="1.0" encoding="UTF-8"?>
 +<protocol name="ncu_control_v1">
 +  <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
-+  <interface name="ncu_control_v1" version="3">
++  <interface name="ncu_control_v1" version="4">
 +    <description summary="Private nested session input lease">
 +      Available to the inherited agent connection and one UID-authenticated preview.
 +      Mode 0 is manual,
@@ -72,10 +73,25 @@ index 0000000..c04a9f0
 +      <arg name="status" type="uint" summary="0 read, 1 revoked, 2 unsupported focus, 3 timeout, 4 focus lost, 5 busy"/>
 +    </event>
 +    <event name="role" since="3"><arg name="preview" type="uint" summary="0 agent, 1 preview"/></event>
++    <event name="pointer_lock" since="4">
++      <description summary="Application pointer lock and restored cursor position">
++        Sent only to the armed preview, initially on arm and when the active
++        application constraint changes. locked is 1 for a pointer lock, otherwise
++        0. Coordinates are fixed-point screenshot pixels on the session output,
++        after applying any application cursor-position hint on unlock. These
++        events describe compositor state, not completion of application work.
++        Discard events from a revoked epoch. The preview must release its host
++        lock on disarm, ownership change, resize or loss of focus as well.
++      </description>
++      <arg name="epoch" type="uint"/>
++      <arg name="locked" type="uint"/>
++      <arg name="x" type="fixed"/>
++      <arg name="y" type="fixed"/>
++    </event>
 +  </interface>
 +</protocol>
 diff --git a/src/input/cursor.c b/src/input/cursor.c
-index 9867956..b3a50b3 100644
+index 9867956..819b8c3 100644
 --- a/src/input/cursor.c
 +++ b/src/input/cursor.c
 @@ -29,6 +29,7 @@
@@ -86,7 +102,31 @@ index 9867956..b3a50b3 100644
  #include "layers.h"
  #include "menu/menu.h"
  #include "output.h"
-@@ -921,6 +922,7 @@ handle_motion(struct wl_listener *listener, void *data)
+@@ -779,6 +780,7 @@ handle_constraint_destroy(struct wl_listener *listener, void *data)
+ 		}
+ 		wl_list_init(&seat->constraint_commit.link);
+ 		seat->current_constraint = NULL;
++		ncu_pointer_lock_changed();
+ 	}
+ 
+ 	free(constraint);
+@@ -825,6 +827,7 @@ constrain_cursor(struct server *server, struct wlr_pointer_constraint_v1
+ 
+ 	if (!constraint) {
+ 		wl_list_init(&seat->constraint_commit.link);
++		ncu_pointer_lock_changed();
+ 		return;
+ 	}
+ 
+@@ -832,6 +835,7 @@ constrain_cursor(struct server *server, struct wlr_pointer_constraint_v1
+ 	seat->constraint_commit.notify = handle_constraint_commit;
+ 	wl_signal_add(&constraint->surface->events.commit,
+ 		&seat->constraint_commit);
++	ncu_pointer_lock_changed();
+ }
+ 
+ static void
+@@ -921,6 +925,7 @@ handle_motion(struct wl_listener *listener, void *data)
  	struct seat *seat = wl_container_of(listener, seat, on_cursor.motion);
  	struct server *server = seat->server;
  	struct wlr_pointer_motion_event *event = data;
@@ -94,7 +134,7 @@ index 9867956..b3a50b3 100644
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
  
-@@ -975,6 +977,7 @@ handle_motion_absolute(struct wl_listener *listener, void *data)
+@@ -975,6 +980,7 @@ handle_motion_absolute(struct wl_listener *listener, void *data)
  	 */
  	struct seat *seat = wl_container_of(listener, seat, on_cursor.motion_absolute);
  	struct wlr_pointer_motion_absolute_event *event = data;
@@ -102,7 +142,7 @@ index 9867956..b3a50b3 100644
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
  
-@@ -1295,6 +1298,7 @@ handle_button(struct wl_listener *listener, void *data)
+@@ -1295,6 +1301,7 @@ handle_button(struct wl_listener *listener, void *data)
  	 */
  	struct seat *seat = wl_container_of(listener, seat, on_cursor.button);
  	struct wlr_pointer_button_event *event = data;
@@ -110,7 +150,7 @@ index 9867956..b3a50b3 100644
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
  
-@@ -1442,6 +1446,7 @@ handle_axis(struct wl_listener *listener, void *data)
+@@ -1442,6 +1449,7 @@ handle_axis(struct wl_listener *listener, void *data)
  	struct seat *seat = wl_container_of(listener, seat, on_cursor.axis);
  	struct server *server = seat->server;
  	struct wlr_pointer_axis_event *event = data;
@@ -252,10 +292,10 @@ index a9afdc4..6c6ba48 100644
    'snap-constraints.c',
 diff --git a/src/ncu.c b/src/ncu.c
 new file mode 100644
-index 0000000..1f03b4c
+index 0000000..bf6bf71
 --- /dev/null
 +++ b/src/ncu.c
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,343 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Opt-in, private-FD input ownership for a nested labwc session. */
 +#define _GNU_SOURCE
@@ -268,6 +308,9 @@ index 0000000..1f03b4c
 +#include <wlr/types/wlr_xdg_shell.h>
 +#include <wlr/backend/wayland.h>
 +#include <wlr/types/wlr_seat.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_output_layout.h>
++#include <wlr/types/wlr_pointer_constraints_v1.h>
 +#include <unistd.h>
 +#include <linux/input-event-codes.h>
 +#include <wayland-server-core.h>
@@ -390,6 +433,21 @@ index 0000000..1f03b4c
 +	return ncu_input(false);
 +}
 +
++void ncu_pointer_lock_changed(void) {
++	if (!enabled || resetting || agent_mode || !preview_armed || !preview_control
++			|| wl_resource_get_version(preview_control) < 4) { return; }
++	struct seat *seat = &srv->seat;
++	struct output *out = output_nearest_to_cursor(srv);
++	if (!out) { return; }
++	double x = seat->cursor->x, y = seat->cursor->y;
++	wlr_output_layout_output_coords(srv->output_layout, out->wlr_output, &x, &y);
++	bool locked = seat->current_constraint
++		&& seat->current_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED;
++	ncu_control_v1_send_pointer_lock(preview_control, epoch, locked,
++		wl_fixed_from_double(x * out->wlr_output->scale),
++		wl_fixed_from_double(y * out->wlr_output->scale));
++}
++
 +static void reset_keyboard(struct wlr_keyboard *kb) {
 +	/* wlr updates keycodes even when labwc discards their input events. */
 +	while (kb->num_keycodes) {
@@ -480,6 +538,7 @@ index 0000000..1f03b4c
 +	if (c == preview) {
 +		preview_armed = !agent_mode && requested == epoch;
 +		ncu_control_v1_send_armed(r, epoch, preview_armed);
++		ncu_pointer_lock_changed();
 +		return;
 +	}
 +	clear_text_focus();
@@ -569,7 +628,7 @@ index 0000000..1f03b4c
 +	if (!owner) { abort(); }
 +	owner_destroy.notify = disconnect_owner;
 +	wl_client_add_destroy_listener(owner, &owner_destroy);
-+	if (!wl_global_create(server->wl_display, &ncu_control_v1_interface, 3, NULL, bind_control)) { abort(); }
++	if (!wl_global_create(server->wl_display, &ncu_control_v1_interface, 4, NULL, bind_control)) { abort(); }
 +	if (!wl_display_add_protocol_logger(server->wl_display, observe_pong, NULL)) { abort(); }
 +	const char *preview_fd = getenv("LABWC_NCU_PREVIEW_FD");
 +	if (preview_fd) {

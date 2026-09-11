@@ -61,8 +61,12 @@ buffer. There is no frame backlog. Agent observations still use PNG images.
 Click **Take control** or press **F12** in the viewer to cancel agent actions and
 use the mouse and keyboard. **Return to agent** / F12 releases manual input and
 resumes agent access. Focus loss releases held input and pauses manual forwarding;
-click Take control again to continue. Middle-button drags use host pointer locking
-when available, allowing continuous Blender orbit/pan. Keyboard layouts come from
+click Take control again to continue. Application pointer locks are mirrored to
+the host when available, allowing continuous Blender orbit/pan. On unlock, the
+preview restores the host cursor to the application's position and preserves
+relative movement until the pointer leaves the preview, even if the host ignores
+the restoration hint. Clicking or scrolling does not reposition the cursor.
+Keyboard layouts come from
 GTK's host Wayland keyboard map. Clipboard transfer, IME composition and touch/tablet
 forwarding are not implemented; host-reserved shortcuts remain host shortcuts.
 

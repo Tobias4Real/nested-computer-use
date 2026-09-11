@@ -46,6 +46,14 @@ static struct zwp_pointer_constraints_v1 *host_constraints;
 static struct zwp_relative_pointer_v1 *host_relative;
 static struct zwp_locked_pointer_v1 *host_lock;
 static bool pointer_locked, toggle_down;
+enum pointer_phase { POINTER_ABSOLUTE, POINTER_PENDING, POINTER_LOCKED,
+                     POINTER_RESTORING, POINTER_RELATIVE };
+static enum pointer_phase pointer_phase;
+static bool nested_locked;
+static struct wl_callback *restore_sync;
+static guint restore_timeout;
+static double lock_x, lock_y;
+static uint64_t lock_changes;
 static struct wl_shm *shm;
 static struct wl_output *output;
 static uint32_t output_id, output_width, output_height, output_generation, frame_generation;
@@ -107,11 +115,14 @@ static void write_stats(void) {
     char text[768];
     snprintf(text, sizeof(text),
              "{\"frames\":%llu,\"allocations\":%llu,\"transport\":\"%s\",\"width\":%u,\"height\":%"
-             "u,\"mode\":%u,\"armed\":%s,\"time\":%.6f,\"view\":[%.2f,%.2f,%d,%d]}\n",
+             "u,\"mode\":%u,\"armed\":%s,\"time\":%.6f,\"view\":[%.2f,%.2f,%d,%d],"
+             "\"pointer_phase\":%u,\"nested_locked\":%s,\"lock_changes\":%llu,"
+             "\"lock_position\":[%.3f,%.3f]}\n",
              (unsigned long long)frames, (unsigned long long)allocations,
              shown_gpu ? "dmabuf" : "shm", shown_width, shown_height, mode,
              armed ? "true" : "false", g_get_monotonic_time() / 1000000.0, point.x, point.y,
-             gtk_widget_get_width(picture), gtk_widget_get_height(picture));
+             gtk_widget_get_width(picture), gtk_widget_get_height(picture), pointer_phase,
+             nested_locked ? "true" : "false", (unsigned long long)lock_changes, lock_x, lock_y);
     g_file_set_contents(stats_path, text, -1, NULL);
 }
 static void slot_clear(struct slot *s) {
@@ -405,14 +416,27 @@ static void unlock_pointer(void) {
         zwp_locked_pointer_v1_destroy(host_lock);
         host_lock = NULL;
     }
+    pointer_locked = false;
+}
+static void cancel_restore(void) {
+    if (restore_sync) {
+        wl_callback_destroy(restore_sync);
+        restore_sync = NULL;
+    }
+    if (restore_timeout) {
+        g_source_remove(restore_timeout);
+        restore_timeout = 0;
+    }
+}
+static void clear_local_input(void) {
+    cancel_restore();
+    unlock_pointer();
     if (host_relative) {
         zwp_relative_pointer_v1_destroy(host_relative);
         host_relative = NULL;
     }
-    pointer_locked = false;
-}
-static void clear_local_input(void) {
-    unlock_pointer();
+    nested_locked = false;
+    pointer_phase = POINTER_ABSOLUTE;
     memset(keys, 0, sizeof(keys));
     buttons = 0;
     have_position = false;
@@ -421,6 +445,9 @@ static void clear_local_input(void) {
     key_state = keymap ? xkb_state_new(keymap) : NULL;
 }
 static void release_control(void);
+static void ensure_relative_pointer(void);
+static void control_pointer_lock(void *d, struct ncu_control_v1 *c, uint32_t e,
+                                 uint32_t locked, wl_fixed_t x, wl_fixed_t y);
 static bool refresh_keymap(void) {
     GdkSeat *host_seat = gdk_display_get_default_seat(gtk_widget_get_display(window));
     GdkDevice *device = gdk_seat_get_keyboard(host_seat);
@@ -471,8 +498,10 @@ static void control_state(void *d, struct ncu_control_v1 *c, uint32_t m, uint32_
 }
 static void control_armed(void *d, struct ncu_control_v1 *c, uint32_t e, uint32_t accepted) {
     armed = accepted && e == epoch && !mode;
-    if (armed)
+    if (armed) {
         send_keymap();
+        ensure_relative_pointer();
+    }
     if (label) {
         status_label();
         write_stats();
@@ -484,8 +513,11 @@ static void control_role(void *d, struct ncu_control_v1 *c, uint32_t preview) {
     if (!preview)
         g_error("Expected the session preview endpoint");
 }
-static const struct ncu_control_v1_listener control_listener = {control_state, control_armed,
-                                                                control_barrier, control_role};
+static const struct ncu_control_v1_listener control_listener = {
+    .state = control_state, .armed = control_armed,
+    .barrier_done = control_barrier, .role = control_role,
+    .pointer_lock = control_pointer_lock,
+};
 static void take_control(GtkButton *button, gpointer data) {
     gtk_widget_grab_focus(picture);
     takeover_pending = true;
@@ -527,12 +559,32 @@ static bool map_point(double x, double y, double *px, double *py) {
     *py = (y - (h - shown_height * scale) / 2) / scale;
     return *px >= 0 && *py >= 0 && *px < shown_width && *py < shown_height;
 }
+static void pointer_leave(GtkEventControllerMotion *controller, gpointer data) {
+    if (nested_locked || buttons)
+        return;
+    cancel_restore();
+    pointer_phase = POINTER_ABSOLUTE;
+    have_position = false;
+}
 static void pointer_position(double x, double y, uint32_t time) {
     double px, py;
     bool inside = map_point(x, y, &px, &py);
-    if (!armed || pointer_locked || (!inside && !buttons))
+    if (!armed)
         return;
-    if (buttons && have_position) {
+    if (!inside && !buttons && !nested_locked) {
+        pointer_leave(NULL, NULL);
+        return;
+    }
+    /* Once restored, keep using real movement deltas until the pointer leaves
+     * the picture. Host compositors may ignore position hints, and GTK may
+     * retain a pre-warp absolute position until the next motion event. */
+    if (pointer_phase != POINTER_ABSOLUTE && host_relative) {
+        last_x = px;
+        last_y = py;
+        have_position = true;
+        return;
+    }
+    if ((buttons || pointer_phase != POINTER_ABSOLUTE) && have_position) {
         zwlr_virtual_pointer_v1_motion(pointer, time,
                                        wl_fixed_from_double((px - last_x) / output_scale),
                                        wl_fixed_from_double((py - last_y) / output_scale));
@@ -547,7 +599,7 @@ static void pointer_position(double x, double y, uint32_t time) {
 static void relative_motion(void *d, struct zwp_relative_pointer_v1 *p, uint32_t hi, uint32_t lo,
                             wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t dx_unaccel,
                             wl_fixed_t dy_unaccel) {
-    if (!armed || !pointer_locked)
+    if (!armed || !have_position || !shown_width || !shown_height || pointer_phase == POINTER_ABSOLUTE)
         return;
     double scale = fmin((double)gtk_widget_get_width(picture) / shown_width,
                         (double)gtk_widget_get_height(picture) / shown_height) *
@@ -562,29 +614,93 @@ static void relative_motion(void *d, struct zwp_relative_pointer_v1 *p, uint32_t
     flush_remote();
 }
 static const struct zwp_relative_pointer_v1_listener relative_listener = {relative_motion};
+static struct wl_pointer *host_pointer(void) {
+    GdkDevice *device =
+        gdk_seat_get_pointer(gdk_display_get_default_seat(gtk_widget_get_display(window)));
+    return device ? gdk_wayland_device_get_wl_pointer(device) : NULL;
+}
+static void ensure_relative_pointer(void) {
+    struct wl_pointer *p = host_pointer();
+    if (!host_relative && host_relative_manager && p) {
+        host_relative = zwp_relative_pointer_manager_v1_get_relative_pointer(host_relative_manager, p);
+        zwp_relative_pointer_v1_add_listener(host_relative, &relative_listener, NULL);
+    }
+}
 static void host_locked(void *d, struct zwp_locked_pointer_v1 *p) {
     pointer_locked = true;
+    pointer_phase = POINTER_LOCKED;
+    write_stats();
 }
 static void host_unlocked(void *d, struct zwp_locked_pointer_v1 *p) {
-    pointer_locked = false;
+    /* An unsolicited host unlock revokes manual input rather than leaving a
+     * defunct oneshot lock or continuing an application drag without focus. */
+    release_control();
 }
 static const struct zwp_locked_pointer_v1_listener lock_listener = {host_locked, host_unlocked};
 static void lock_pointer(void) {
+    cancel_restore();
+    pointer_phase = POINTER_PENDING;
     if (host_lock || !host_constraints || !host_relative_manager)
         return;
     GdkSurface *surface = gtk_native_get_surface(gtk_widget_get_native(window));
-    GdkDevice *device =
-        gdk_seat_get_pointer(gdk_display_get_default_seat(gtk_widget_get_display(window)));
-    struct wl_pointer *host_pointer = device ? gdk_wayland_device_get_wl_pointer(device) : NULL;
-    if (!surface || !host_pointer)
+    struct wl_pointer *p = host_pointer();
+    if (!surface || !p)
         return;
-    host_relative =
-        zwp_relative_pointer_manager_v1_get_relative_pointer(host_relative_manager, host_pointer);
-    zwp_relative_pointer_v1_add_listener(host_relative, &relative_listener, NULL);
+    ensure_relative_pointer();
     host_lock = zwp_pointer_constraints_v1_lock_pointer(
-        host_constraints, gdk_wayland_surface_get_wl_surface(surface), host_pointer, NULL,
+        host_constraints, gdk_wayland_surface_get_wl_surface(surface), p, NULL,
         ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
     zwp_locked_pointer_v1_add_listener(host_lock, &lock_listener, NULL);
+}
+static void restore_done(void *d, struct wl_callback *cb, uint32_t serial) {
+    cancel_restore();
+    pointer_phase = POINTER_RELATIVE;
+    write_stats();
+}
+static const struct wl_callback_listener restore_listener = {restore_done};
+static gboolean restore_expired(gpointer d) {
+    restore_timeout = 0;
+    release_control();
+    return G_SOURCE_REMOVE;
+}
+static void restore_pointer(double px, double py) {
+    cancel_restore();
+    pointer_phase = POINTER_RESTORING;
+    GdkSurface *surface = gtk_native_get_surface(gtk_widget_get_native(window));
+    if (host_lock && pointer_locked && surface && shown_width && shown_height) {
+        double w = gtk_widget_get_width(picture), h = gtk_widget_get_height(picture);
+        double scale = fmin(w / shown_width, h / shown_height);
+        graphene_point_t local = GRAPHENE_POINT_INIT(
+            (w - shown_width * scale) / 2 + px * scale,
+            (h - shown_height * scale) / 2 + py * scale), position;
+        if (gtk_widget_compute_point(picture, window, &local, &position)) {
+            zwp_locked_pointer_v1_set_cursor_position_hint(host_lock,
+                wl_fixed_from_double(position.x), wl_fixed_from_double(position.y));
+            /* The hint is double-buffered and must be committed before destroy. */
+            wl_surface_commit(gdk_wayland_surface_get_wl_surface(surface));
+        }
+    }
+    unlock_pointer();
+    struct wl_display *host = gdk_wayland_display_get_wl_display(gtk_widget_get_display(window));
+    restore_sync = wl_display_sync(host);
+    wl_callback_add_listener(restore_sync, &restore_listener, NULL);
+    restore_timeout = g_timeout_add(1000, restore_expired, NULL);
+    wl_display_flush(host);
+}
+static void control_pointer_lock(void *d, struct ncu_control_v1 *c, uint32_t e,
+                                 uint32_t locked, wl_fixed_t x, wl_fixed_t y) {
+    if (!armed || e != epoch)
+        return;
+    lock_x = wl_fixed_to_double(x);
+    lock_y = wl_fixed_to_double(y);
+    lock_changes++;
+    bool was_locked = nested_locked;
+    nested_locked = locked != 0;
+    if (nested_locked && !was_locked)
+        lock_pointer();
+    else if (!nested_locked && was_locked)
+        restore_pointer(lock_x, lock_y);
+    write_stats();
 }
 static uint32_t button_code(unsigned b) {
     switch (b) {
@@ -636,6 +752,10 @@ static gboolean input_event(GtkEventControllerLegacy *controller, GdkEvent *even
         return TRUE;
     if (!armed)
         return FALSE;
+    if (type == GDK_LEAVE_NOTIFY && !nested_locked && !buttons) {
+        pointer_leave(NULL, NULL);
+        return FALSE;
+    }
     if (type == GDK_KEY_PRESS || type == GDK_KEY_RELEASE) {
         if (!refresh_keymap() || !armed)
             return TRUE;
@@ -654,14 +774,10 @@ static gboolean input_event(GtkEventControllerLegacy *controller, GdkEvent *even
         return TRUE;
     }
     if (type == GDK_SCROLL) {
-        /* GTK 4 scroll events have no position. Retain the last host
-         * position across a pointer lock and restore its absolute location. */
+        /* Buttons and scrolling act at the nested cursor. Cached GTK positions
+         * can predate an application warp and must never reposition it. */
         if (!have_position)
             return TRUE;
-        if (!pointer_locked && last_x >= 0 && last_y >= 0 && last_x < shown_width &&
-            last_y < shown_height)
-            zwlr_virtual_pointer_v1_motion_absolute(pointer, time, last_x, last_y, shown_width,
-                                                    shown_height);
         /* Some clients coalesce motion and scroll in one pointer frame. */
         zwlr_virtual_pointer_v1_frame(pointer);
         double dx = 0, dy = 0;
@@ -709,7 +825,8 @@ static gboolean input_event(GtkEventControllerLegacy *controller, GdkEvent *even
         if (type == GDK_BUTTON_PRESS && !map_point(local.x, local.y, &px, &py))
             return FALSE;
         gtk_widget_grab_focus(picture);
-        pointer_position(local.x, local.y, time);
+        if (!have_position)
+            pointer_position(local.x, local.y, time);
         bool down = type == GDK_BUTTON_PRESS;
         if (!down && !(buttons & (1u << b)))
             return TRUE;
@@ -718,12 +835,6 @@ static gboolean input_event(GtkEventControllerLegacy *controller, GdkEvent *even
             buttons |= 1u << b;
         else
             buttons &= ~(1u << b);
-        if (b == 2) {
-            if (down)
-                lock_pointer();
-            else
-                unlock_pointer();
-        }
         zwlr_virtual_pointer_v1_frame(pointer);
     } else
         return FALSE;
@@ -781,9 +892,9 @@ static void registry_global(void *d, struct wl_registry *r, uint32_t id, const c
         zwp_linux_dmabuf_v1_add_listener(dmabuf, &dma_listener, NULL);
     }
     if (!strcmp(name, "ncu_control_v1")) {
-        if (version < 3)
+        if (version < 4)
             g_error("Rebuild labwc and start a new session for interactive preview");
-        control = wl_registry_bind(r, id, &ncu_control_v1_interface, 3);
+        control = wl_registry_bind(r, id, &ncu_control_v1_interface, 4);
         ncu_control_v1_add_listener(control, &control_listener, NULL);
     }
 #undef BIND
@@ -881,6 +992,9 @@ int main(int argc, char **argv) {
     gtk_event_controller_set_propagation_phase(input, GTK_PHASE_CAPTURE);
     g_signal_connect(input, "event", G_CALLBACK(input_event), NULL);
     gtk_widget_add_controller(picture, input);
+    GtkEventController *motion = gtk_event_controller_motion_new();
+    g_signal_connect(motion, "leave", G_CALLBACK(pointer_leave), NULL);
+    gtk_widget_add_controller(picture, motion);
     GtkEventController *focus = gtk_event_controller_focus_new();
     g_signal_connect(focus, "leave", G_CALLBACK(picture_focus_leave), NULL);
     gtk_widget_add_controller(picture, focus);

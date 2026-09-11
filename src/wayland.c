@@ -138,8 +138,10 @@ static void control_barrier(void *d, struct ncu_control_v1 *c, uint32_t cookie, 
     }
 }
 static void control_role(void *d, struct ncu_control_v1 *c, uint32_t preview) {}
-static const struct ncu_control_v1_listener control_listener = {control_state, control_armed,
-                                                                control_barrier, control_role};
+static const struct ncu_control_v1_listener control_listener = {
+    .state = control_state, .armed = control_armed,
+    .barrier_done = control_barrier, .role = control_role,
+};
 static void geometry(void *d, struct wl_output *p, int32_t x, int32_t y, int32_t w, int32_t h,
                      int32_t sub, const char *make, const char *model, int32_t transform) {
     ((struct output *)d)->transform = transform;

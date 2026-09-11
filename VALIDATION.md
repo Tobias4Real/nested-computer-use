@@ -1,4 +1,24 @@
-# Validation record — 2026-09-08
+# Validation record — 2026-09-11
+
+Application-driven preview pointer locking: `./scripts/build.sh` and
+`./scripts/validate.sh` passed, including all nine unit tests. The compositor
+patch applies to the pinned upstream commit; the control protocol XML copies
+and SHA-256 pins agree.
+
+The preview regression sends raw input only to a disposable headless test host.
+It verifies Blender orbit followed by three middle clicks without movement:
+the compositor's restored cursor position and Blender rotation remain unchanged.
+It also checks continuity of the next real movement, stale host absolute
+coordinates (emulating an ignored restoration hint), re-entry into the preview,
+and ownership revocation while both application and host pointer locks are active.
+Existing preview rendering, focus-loss/disconnect cleanup, Blender navigation,
+text, accessibility, native isolation, and process-failure checks also pass.
+Artifacts are under `build/validation/`, including `preview/results.json`.
+
+The preview now requires NCU control v4. Use a fresh session and preview after
+rebuilding; existing compositor processes retain the older protocol and behavior.
+
+## Previous validation — 2026-09-08
 
 Helium punctuation follow-up: the rebuilt client and `./scripts/validate.sh`
 passed, including nine unit tests and 12 browser cases. The exact reported

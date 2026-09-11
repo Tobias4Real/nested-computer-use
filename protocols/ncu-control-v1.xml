@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="ncu_control_v1">
   <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
-  <interface name="ncu_control_v1" version="3">
+  <interface name="ncu_control_v1" version="4">
     <description summary="Private nested session input lease">
       Available to the inherited agent connection and one UID-authenticated preview.
       Mode 0 is manual,
@@ -31,5 +31,20 @@
       <arg name="status" type="uint" summary="0 read, 1 revoked, 2 unsupported focus, 3 timeout, 4 focus lost, 5 busy"/>
     </event>
     <event name="role" since="3"><arg name="preview" type="uint" summary="0 agent, 1 preview"/></event>
+    <event name="pointer_lock" since="4">
+      <description summary="Application pointer lock and restored cursor position">
+        Sent only to the armed preview, initially on arm and when the active
+        application constraint changes. locked is 1 for a pointer lock, otherwise
+        0. Coordinates are fixed-point screenshot pixels on the session output,
+        after applying any application cursor-position hint on unlock. These
+        events describe compositor state, not completion of application work.
+        Discard events from a revoked epoch. The preview must release its host
+        lock on disarm, ownership change, resize or loss of focus as well.
+      </description>
+      <arg name="epoch" type="uint"/>
+      <arg name="locked" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </event>
   </interface>
 </protocol>

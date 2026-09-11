@@ -2,7 +2,7 @@
 
 The only injected host input targets that disposable host, never the real desktop.
 """
-import base64, concurrent.futures, json, os, signal, subprocess, sys, time
+import base64, concurrent.futures, json, os, select, signal, socket, subprocess, sys, time
 from pathlib import Path
 from mcp_client import ROOT, Client
 sys.path.insert(0, str(ROOT / 'src'))
@@ -12,6 +12,7 @@ out = ROOT / 'build/validation/preview'
 out.mkdir(parents=True, exist_ok=True)
 sessions = []
 viewer = None
+input_driver = None
 clients = []
 report = []
 
@@ -168,7 +169,74 @@ try:
         hostcall('drag',from_x=x,from_y=y,to_x=tx,to_y=ty,mouse_button='middle',modifiers=mods,duration_ms=350)
         wait(lambda: blender()['views'][0][metric]!=before,'Blender '+metric)
     passed('Manual preview drives Blender orbit, Shift-pan and Ctrl-zoom with pointer locks')
-    hostcall('press_key',key='F12');wait(lambda: stats()['mode']==1,'Blender resume')
+    # Raw button commands deliberately omit the absolute move that MCP click
+    # normally injects. This reproduces orbit -> release -> click again in place.
+    subprocess.run(['cc', '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-Wall', '-Wextra',
+        '-Wno-unused-parameter', '-I'+str(ROOT/'build/protocols'),
+        str(ROOT/'tests/preview_input.c'), str(ROOT/'build/protocols/ncu-control-v1.c'),
+        str(ROOT/'build/protocols/wlr-virtual-pointer-unstable-v1.c'),
+        '-lwayland-client', '-lm', '-o', str(out/'preview-input')], check=True)
+    def input_reply(expected):
+        assert select.select([input_driver.stdout], [], [], 5)[0], 'Test input driver timed out'
+        assert input_driver.stdout.readline().strip()==expected
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(read_session(host)['preview_socket'])
+        input_driver=subprocess.Popen([str(out/'preview-input'), str(connection.fileno())],
+            pass_fds=(connection.fileno(),), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    input_reply('ready')
+    def raw(command):
+        input_driver.stdin.write(command+'\n');input_driver.stdin.flush();input_reply('ok')
+    x,y=point(500,350)
+    raw('move 500 10 1280 900')
+    wait(lambda: stats()['pointer_phase']==0,'leave picture resets absolute positioning')
+    raw(f'move {x} {y} 1280 900')
+    before=blender()['views'][0]['rotation']
+    raw('button 274 1')
+    wait(lambda: stats()['nested_locked'] and stats()['pointer_phase']==2,'application and host lock')
+    raw('relative 90 45')
+    wait(lambda: blender()['views'][0]['rotation']!=before,'raw orbit')
+    raw('button 274 0')
+    wait(lambda: not stats()['nested_locked'] and stats()['pointer_phase']==4,'cursor restoration')
+    restored=stats()['lock_position']
+    released_at=time.monotonic()
+    wait(lambda: blender()['time']>released_at,'Blender post-release telemetry')
+    rotation=blender()['views'][0]['rotation']
+    for repeat in range(3):
+        if repeat==1:
+            # Emulate a host retaining its old absolute position despite the
+            # restore hint. This is not physical relative movement.
+            raw(f'move {x} {y} 1280 900')
+        changes=stats()['lock_changes']
+        raw('button 274 1')
+        wait(lambda: stats()['lock_changes']>changes and stats()['nested_locked'],'repeat lock')
+        position=stats()['lock_position']
+        assert all(abs(a-b)<1 for a,b in zip(position,restored)),(restored,position)
+        raw('button 274 0')
+        wait(lambda: not stats()['nested_locked'] and stats()['pointer_phase']==4,'repeat restoration')
+        released_at=time.monotonic()
+        wait(lambda: blender()['time']>released_at,'repeat Blender telemetry')
+        assert blender()['views'][0]['rotation']==rotation
+    # The first real movement after restoration must also be continuous.
+    raw('relative 12 6')
+    raw('button 274 1')
+    wait(lambda: stats()['nested_locked'],'lock after real movement')
+    position=stats()['lock_position']
+    s=stats(); preview_scale=min(s['view'][2]/s['width'], s['view'][3]/s['height'])
+    expected=[restored[0]+12/preview_scale,restored[1]+6/preview_scale]
+    assert all(abs(a-b)<1 for a,b in zip(position,expected)),(expected,position)
+    raw('button 274 0')
+    wait(lambda: not stats()['nested_locked'] and stats()['pointer_phase']==4,'final restoration')
+    passed('Repeated middle clicks preserve restored cursor and rotation; subsequent motion stays continuous')
+    raw('button 274 1')
+    wait(lambda: stats()['nested_locked'] and stats()['pointer_phase']==2,'lock before revocation')
+    request(child,dict(op='mode',mode='agent'))
+    wait(lambda: not stats()['armed'] and not stats()['nested_locked'] and stats()['pointer_phase']==0,
+        'revocation clears both locks')
+    raw('button 274 0')
+    input_driver.stdin.close();input_driver.wait(timeout=5);input_driver=None
+    request(host,dict(op='mode',mode='agent'))
+    passed('Ownership revocation clears an active application and host pointer lock')
+    wait(lambda: stats()['mode']==1,'Blender resume')
     call(cc,'get_app_state',app='preview-target')
     viewer.terminate();viewer.wait(timeout=3);viewer=None
     viewer=launch_viewer(True)
@@ -194,6 +262,8 @@ try:
     assert request(child,dict(op='status'))['mode']=='manual'
     passed('Preview crash releases held input and leaves the session manual')
 finally:
+    if input_driver is not None:
+        input_driver.terminate();input_driver.wait(timeout=3)
     if viewer is not None:
         viewer.terminate();viewer.wait(timeout=3)
     for c in clients: c.close()
