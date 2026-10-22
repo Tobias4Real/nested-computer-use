@@ -8,9 +8,10 @@ portal remote desktop, VNC, uinput, XTest or host automation backend is used.
 ## Build
 
 The tested platform is Fedora 44, with labwc **0.9.6** at commit
-`12987307a5de32db5acbb3f59d41277373ab969e`, linked to **wlroots 0.19.3**.
-`versions.json` records source pins and protocol hashes. The build refuses a
-different wlroots version or an incompatible labwc checkout.
+`12987307a5de32db5acbb3f59d41277373ab969e`. The build compiles **wlroots 0.19.3**
+and **libsfdo 0.1.4** from pinned source commits and links them statically into
+labwc, even when system shared libraries are installed. `versions.json` records
+source pins and protocol hashes. The build refuses incompatible source checkouts.
 
 ```bash
 cd /code/misc/nested-computer-use
@@ -19,11 +20,20 @@ cd /code/misc/nested-computer-use
 ```
 
 The compositor builds into `build/labwc/labwc`; the persistent client is
-`build/ncu-wayland`. No system compositor is replaced. The patch is
-[`patches/labwc-0.9.6-ncu.patch`](patches/labwc-0.9.6-ncu.patch).
+`build/ncu-wayland`. No system compositor is replaced. The patches are
+[`patches/labwc-0.9.6-ncu.patch`](patches/labwc-0.9.6-ncu.patch) and
+[`patches/labwc-0.9.6-bundled-deps.patch`](patches/labwc-0.9.6-bundled-deps.patch).
 For another distribution, install equivalent development packages from the
-Fedora script and the exact wlroots version before building. Python uses the
+Fedora script before building. Python uses the
 system interpreter so PyGObject and pyatspi are available without pip.
+
+Compilation can run entirely inside a Fedora Toolbox container with this checkout
+mounted there. Run the dependency installer and build script inside the container;
+wlroots and libsfdo development packages and host overlays are unnecessary.
+The resulting executables still use other system shared libraries, which must be
+available on the host when running there. Check with `ldd build/labwc/labwc`;
+it should contain no `libwlroots` or `libsfdo` dependency. Existing build directories
+are reconfigured automatically to discard cached system dependencies.
 
 ## Start and use
 

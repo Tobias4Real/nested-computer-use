@@ -1,4 +1,23 @@
-# Validation record — 2026-09-11
+# Validation record — 2026-10-22
+
+Bundled static dependencies: `./scripts/build.sh` passed in a Fedora 44 container
+without wlroots or libsfdo runtime/development packages. The existing build
+directory migrated from system dependencies; a separate clean Meson setup and
+build also passed. Both patches apply cleanly to pinned upstream labwc.
+The source checkouts match the wlroots 0.19.3 and libsfdo 0.1.4 commit pins in
+`versions.json`. Both compositor builds and both C clients have no unresolved
+libraries and no `libwlroots` or `libsfdo` dependencies in `ldd` output;
+`readelf -d` also confirms neither dependency in the compositor.
+
+`./scripts/validate.sh` passed, including nine unit tests, preview DMA-BUF and
+shared-memory rendering, Blender pointer locks/navigation, text delivery,
+accessibility, native isolation, cancellation, and process-failure recovery.
+The optional Helium regression was skipped because Helium and/or `wl-paste`
+was unavailable. Validation used fresh isolated sessions. Host overlay removal
+was not tested. Build and linkage logs are in `build/bundled-*.log` and
+`build/bundled-linkage.json`; integration artifacts are in `build/validation/`.
+
+## Previous validation — 2026-09-11
 
 Application-driven preview pointer locking: `./scripts/build.sh` and
 `./scripts/validate.sh` passed, including all nine unit tests. The compositor

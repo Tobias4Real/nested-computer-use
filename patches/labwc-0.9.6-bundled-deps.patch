@@ -1,0 +1,36 @@
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -54,7 +54,7 @@
+ 
+ wlroots = dependency(
+   'wlroots-0.19',
+-  default_options: ['default_library=static', 'examples=false'],
++  default_options: ['default_library=static', 'examples=false', 'xwayland=disabled'],
+   version: ['>=0.19.0', '<0.20.0'],
+ )
+ 
+diff --git a/subprojects/wlroots.wrap b/subprojects/wlroots.wrap
+--- a/subprojects/wlroots.wrap
++++ b/subprojects/wlroots.wrap
+@@ -1,6 +1,7 @@
+ [wrap-git]
+ url = https://gitlab.freedesktop.org/wlroots/wlroots.git
+-revision = 0.19
++# 0.19.3
++revision = 88a869855742281c98c22cab9641b317b8d065ef
+ 
+ [provide]
+ dependency_names = wlroots-0.19
+diff --git a/subprojects/libsfdo.wrap b/subprojects/libsfdo.wrap
+--- a/subprojects/libsfdo.wrap
++++ b/subprojects/libsfdo.wrap
+@@ -1,6 +1,7 @@
+ [wrap-git]
+ url = https://gitlab.freedesktop.org/vyivel/libsfdo.git
+-revision = v0.1.4
++# v0.1.4
++revision = 82115b19317f065ea3c4f52e62549bec81521203
+ 
+ [provide]
+ dependency_names = libsfdo-basedir, libsfdo-desktop, libsfdo-icon
