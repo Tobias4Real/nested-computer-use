@@ -1,6 +1,9 @@
 <?xml version="1.0"?>
 <openbox_menu>
   <menu id="root-menu" label="Desktop">
+    <!-- Reference labwc's built-in menu; a label would define an empty duplicate. -->
+    <menu id="client-list-combined-menu"/>
+    <separator/>
     <item label="Terminal">
       <action name="Execute">
         <command>foot</command>

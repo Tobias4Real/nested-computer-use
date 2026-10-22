@@ -63,6 +63,7 @@ trap 'exit 129' HUP
 
 # Start the preview separately so its lifetime can be waited on.
 session=$("$ncu" start --backend headless)
+echo "Session: $session"
 "$ncu" launch --session "$session" -- "$@"
 codex mcp add "$name" -- "$ncu" mcp --session "$session"
 registered=1

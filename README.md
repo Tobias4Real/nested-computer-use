@@ -70,6 +70,12 @@ Keyboard layouts come from
 GTK's host Wayland keyboard map. Clipboard transfer, IME composition and touch/tablet
 forwarding are not implemented; host-reserved shortcuts remain host shortcuts.
 
+To restore a minimized application while in manual mode, right-click an empty
+area of the nested desktop, open **Windows**, and select the application.
+Minimized windows appear in parentheses. **Alt+Tab** also switches to minimized
+windows when the host forwards the shortcut. Start a new session to pick up
+changes to the desktop menu.
+
 The preview has its own Wayland connection, independent of serialized agent RPCs.
 Closing, covering or minimizing it does not stop headless application rendering.
 Only one preview can connect to a session at a time. Rebuild and start a new
