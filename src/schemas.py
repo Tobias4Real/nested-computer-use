@@ -190,3 +190,31 @@ def validate(schema, value, path="arguments"):
             raise ValueError(f"{path}: outside bounds")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError(f"{path}: unsupported value")
+
+# Fixed-session adapters retain TOOLS verbatim. The broker requires an explicit
+# identity on every desktop operation; there is deliberately no selected session.
+import copy
+MANAGED_TOOLS = []
+for original in TOOLS:
+    routed = copy.deepcopy(original)
+    routed["inputSchema"]["properties"]["session_id"] = field("string", maxLength=128)
+    routed["inputSchema"]["required"].append("session_id")
+    MANAGED_TOOLS.append(routed)
+MANAGED_TOOLS += [
+    tool("create_session", "Create a background headless desktop. Reuse request_id on retry; differing parameters with that ID are rejected.",
+         dict(name=field("string", maxLength=200), request_id=field("string", maxLength=200),
+              width=field("integer", minimum=320, maximum=7680), height=field("integer", minimum=240, maximum=4320),
+              owner=field("string", maxLength=200), task=field("string", maxLength=1000)),
+         ["name", "request_id"]),
+    tool("list_sessions", "List all managed desktops, including stopped and failed sessions.", {}, [], True),
+    tool("get_session", "Inspect lifecycle, applications, ownership and attention status.", dict(session_id=S), ["session_id"], True),
+    tool("launch_app", "Launch in this session's private environment. Process start does not establish that a window appeared or the app is ready.",
+         dict(session_id=S, argv=field("array", items=field("string", maxLength=8192), maxItems=100), profile=S), ["session_id"]),
+    tool("stop_session", "Terminate this session and its applications. Its stopped record remains visible.", dict(session_id=S), ["session_id"]),
+    tool("request_help", "Mark Needs attention without opening or selecting any window. Notifications are locally opt-in.",
+         dict(session_id=S, message=field("string", maxLength=2000)), ["session_id", "message"]),
+    tool("cleanup_session", "Remove a stopped/failed session's runtime and registry record. Stop running sessions explicitly first.",
+         dict(session_id=S), ["session_id"]),
+    tool("list_launch_profiles", "List locally configured application launch profiles.", {}, [], True),
+]
+MANAGED_BY_NAME = {t["name"]: t for t in MANAGED_TOOLS}

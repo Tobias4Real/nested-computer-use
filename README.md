@@ -1,7 +1,7 @@
 # Nested Computer Use
 
-A direct Wayland Computer Use MCP bridge for an isolated labwc session. The first
-milestone works: GPU-accelerated Blender, screenshots, clicks, Unicode typing,
+A direct Wayland Computer Use MCP bridge for isolated background labwc desktops,
+with a session manager for viewing and manual control. The first milestone works: GPU-accelerated Blender, screenshots, clicks, Unicode typing,
 keys, middle-button orbit, Shift+middle pan and Ctrl+middle zoom. No Xwayland,
 portal remote desktop, VNC, uinput, XTest or host automation backend is used.
 
@@ -35,14 +35,116 @@ available on the host when running there. Check with `ldd build/labwc/labwc`;
 it should contain no `libwlroots` or `libsfdo` dependency. Existing build directories
 are reconfigured automatically to discard cached system dependencies.
 
-## Start and use
+## Background sessions and the manager
 
-Keep the native nested Wayland window when the host supplies frames reliably:
+Register NCU once, without a manifest:
+
+```bash
+./scripts/codex-config.py > config/codex.local.toml
+# Or register the absolute path with your MCP client:
+codex mcp add nested_computer_use -- /absolute/path/ncu mcp
+```
+
+The persistent local broker maintains a registry while independent supervisors
+own each desktop. MCP clients can disconnect and reconnect without stopping
+applications. There is no current session: every observation and input call takes
+an explicit `session_id`, and actions serialize per session across clients.
+Separate sessions can progress concurrently, including on one MCP connection.
+
+Use these MCP tools:
+
+- `create_session({name, request_id, width?, height?, owner?, task?})` returns a
+  stable `session_id` and manifest path. Dimensions default to 1280 × 800.
+  Keep the same `request_id` on retries. Conflicting parameters are rejected;
+  a failed or stopped desktop is never replaced by retrying its creation.
+- `list_sessions()` and `get_session({session_id})` report lifecycle, health,
+  windows, launched processes, ownership and attention status.
+- `launch_app({session_id, argv?, profile?})` launches an argument array in the
+  private application environment. A profile's arguments precede `argv`.
+  `process_started: true` and `window_appeared: null` mean the process was
+  spawned; use `list_apps` and `get_app_state` to establish window readiness.
+- Existing tools, such as `list_apps({session_id})` and
+  `get_app_state({session_id, app})`, address that exact session.
+- `request_help({session_id, message})` sets **Needs attention**. It never opens
+  a window, changes selection or takes focus. Notifications default to off.
+- `stop_session({session_id})` terminates that desktop and its launched
+  application process groups, retaining a stopped record.
+  `cleanup_session({session_id})` explicitly removes terminated session runtime
+  files and hides its record. Its creation retry key remains reserved.
+
+Agent-created desktops always use the headless backend. Creation and launch
+open no host window. When you want to watch or intervene, open:
+
+```bash
+./ncu manager
+./ncu sessions                      # Inspect without opening a window
+./ncu broker-config --limit 8       # Default number of retained active sessions
+./ncu broker-config --notifications on  # Opt in to notify-send attention notices
+```
+
+The single manager window lists names, owner/task labels, applications, health,
+attention and input ownership. It starts with no selection. Selecting a session
+only observes it; **Take control** explicitly revokes queued/in-flight agent input
+through the compositor epoch. **Return to agent** explicitly resumes agent input.
+Switching sessions or losing focus releases held manual input and leaves the
+previous session manual/paused. Closing the manager leaves sessions running.
+Resizing the window scales the image. **Set desktop size** changes the actual
+resolution and invalidates observations. **Stop session** terminates applications.
+**Clear attention** acknowledges a help request without changing ownership.
+
+Each session supports one preview connection. If a standalone preview already
+owns it, the manager displays an unavailable-viewer message; close that preview
+and click **Reconnect viewer**. It never steals the preview connection or replaces
+the session. Stopped and failed sessions remain visible until explicit cleanup.
+A compositor failure terminates the session applications. Helper or session-bus
+failure retains the failed desktop for manual viewing and inspection; explicit
+stop terminates its applications. A crashed supervisor is reported as failed
+and explicit stop reaps its private processes.
+Failed sessions continue to count toward the limit until stopped or cleaned up.
+
+The registry and broker configuration live under `$XDG_STATE_HOME/ncu` (normally
+`~/.local/state/ncu`). Its authenticated socket lives in `/tmp/ncu-broker-UID/`.
+`NCU_STATE_DIR` and `NCU_BROKER_DIR` override these for isolated environments;
+use the same values for MCP clients and the manager. Runtime directories and
+registry files persist for diagnosis; no time-based cleanup runs automatically.
+
+## Application launch profiles
+
+Define local profiles in `$XDG_CONFIG_HOME/ncu/profiles.json` (normally
+`~/.config/ncu/profiles.json`), or set `NCU_PROFILES` before starting the broker:
+
+```json
+{
+  "blender": {"argv": ["blender", "--factory-startup"]},
+  "browser": {
+    "argv": ["chromium", "--user-data-dir={profile_dir}", "--no-first-run"],
+    "cwd": "{profile_dir}",
+    "env": {"APP_CACHE_DIR": "{profile_dir}/cache"}
+  }
+}
+```
+
+`list_launch_profiles()` lists the configuration. `{profile_dir}` is a stable,
+separate directory for each named profile in each session; `{runtime}` expands
+to the private runtime. Arguments are passed directly without shell evaluation.
+Profiles can supply arguments, a working directory and environment variables,
+but cannot override private Wayland/D-Bus endpoints. Use application-specific
+profile/socket options for apps that otherwise reuse a host instance; a private
+D-Bus alone cannot isolate application-specific files and sockets.
+
+## Standalone sessions and previews
+
+The standalone CLI remains useful for a fixed manifest. These sessions are
+independent of the broker registry. `start` now defaults to headless:
 
 ```bash
 session=$(./ncu start)
 ./ncu launch --session "$session" -- blender --factory-startup
 ./ncu status --session "$session"
+# Open a viewer only when desired:
+./ncu preview --session "$session"
+# Explicitly request a native nested host window:
+./ncu start --backend wayland
 ```
 
 The launcher resolves the host socket to an absolute path **before** replacing
@@ -53,7 +155,7 @@ actual socket names, not guessed `wayland-0` paths. `DISPLAY` and inherited
 `WAYLAND_SOCKET` are removed from application environments. Applications still
 share your filesystem and UID; this is desktop input isolation, not an OS sandbox.
 
-For background operation on a host that throttles hidden windows:
+To explicitly open a preview alongside a standalone background session:
 
 ```bash
 session=$(./ncu start --backend headless --preview --width 1280 --height 800)
@@ -117,12 +219,15 @@ renderer; startup errors are written there and to `build/launcher.log`.
 ./ncu stop --session "$session"
 ```
 
-`ncu stop` stops only the authenticated session's recorded processes. Runtime
+`ncu stop` stops the authenticated supervisor and its launched application groups.
+After a supervisor crash, orphan cleanup authenticates private runtime environments
+and pins process identities with pidfds; it never signals stale recorded PIDs. Runtime
 logs and the manifest remain for diagnosis; stopped manifests never connect to
 the host or start replacement sessions.
 
-## Codex configuration
+## Fixed-session Codex configuration
 
+Use the manifest-free registration above for the default agent workflow.
 For a temporary registration tied to the preview window:
 
 ```bash
@@ -210,7 +315,7 @@ timings, timeout behavior, and acknowledgement limits.
   (`click`, coordinate `scroll`, and drag start) fails before pressing buttons;
   use `mouse_move`. Confinement alone does not forbid absolute positioning.
   Relative drag motion also accounts for scale and supports Blender pointer locks.
-- Actions serialize across MCP clients. Their enqueue epoch is retained through
+- Actions serialize per session across MCP clients. Their enqueue epoch is retained through
   queues. Compositor-side arming is revoked on every ownership transition.
   F12 in the native window or GTK preview toggles ownership and is consumed. The title
   shows the session and current mode. Agent mode filters host keyboard, pointer
@@ -281,7 +386,9 @@ backend. The ownership tests put a native nested compositor inside a separate
 headless test host, allowing genuine backend-forwarded input without touching
 the real host desktop. They check F12, manual/agent exclusivity, a host sentinel,
 privileged global filtering, obscured/minimized rendering and bridge death.
-Further tests cover two MCP clients, takeover during a modifier drag, stale
+Background-session tests cover retry-safe creation, broker restart, concurrent
+MCP routing, agent death, manager selection and switching, preview contention,
+resolution changes, limits and explicit cleanup. Further tests cover two MCP clients, takeover during a modifier drag, stale
 coordinates, scale 2, AT-SPI reference invalidation, compositor failure and MCP
 client death/EOF/cancellation. Results and screenshots are in `build/validation/`;
 see [`VALIDATION.md`](VALIDATION.md) for the recorded run and remaining limits.

@@ -243,5 +243,66 @@ class Isolation(unittest.TestCase):
         )
 
 
+class BackgroundSessions(unittest.TestCase):
+    def test_explicit_routing_schemas(self):
+        from schemas import MANAGED_BY_NAME
+        for name in BY_NAME:
+            original = BY_NAME[name]["inputSchema"]
+            managed = MANAGED_BY_NAME[name]["inputSchema"]
+            self.assertNotIn("session_id", original["properties"])
+            self.assertIn("session_id", managed["required"])
+        schema = MANAGED_BY_NAME["create_session"]["inputSchema"]
+        with self.assertRaises(ValueError):
+            validate(schema, dict(name="task"))
+        validate(schema, dict(name="task", request_id="retry-key"))
+
+    def test_invalid_fixed_manifest_never_falls_back_to_broker(self):
+        from mcp import stdio
+        with patch("ncu.read_session", side_effect=ValueError("Invalid manifest")), patch("broker.broker_request") as broker:
+            for path in ("", "/missing/session.json"):
+                with self.assertRaisesRegex(ValueError, "Invalid manifest"):
+                    stdio(path)
+            broker.assert_not_called()
+
+    def test_retry_reservation_survives_failure_and_restart(self):
+        from broker import Registry
+        with tempfile.TemporaryDirectory() as directory:
+            registry = Registry(directory)
+            args = dict(name="test", request_id="same-request")
+            with patch("ncu.start_session", side_effect=RuntimeError("startup failed")) as spawn:
+                with self.assertRaisesRegex(RuntimeError, "startup failed"):
+                    registry.create(args)
+                retried = Registry(directory).create(args)
+                self.assertEqual(retried["state"], "failed")
+                self.assertEqual(spawn.call_count, 1)
+                with self.assertRaisesRegex(ValueError, "different parameters"):
+                    registry.create(dict(args, width=640))
+            self.assertEqual(len(Registry(directory).records), 1)
+
+    def test_profile_expansion_and_endpoint_protection(self):
+        from broker import resolve_profile
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            profile = dict(argv=["browser", "--user-data-dir={profile_dir}"], cwd="{runtime}", env={"APP_CACHE": "{profile_dir}"})
+            with patch("broker.load_profiles", return_value={"browser": profile}):
+                first = resolve_profile(dict(profile="browser", argv=["https://example.test"]), runtime)
+                second = resolve_profile(dict(profile="browser"), runtime)
+                self.assertEqual(first[0][-1], "https://example.test")
+                self.assertEqual(first[0][1], second[0][1])
+                self.assertEqual(first[1], str(runtime))
+                self.assertTrue(Path(first[2]["APP_CACHE"]).is_dir())
+                for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
+                    profile["env"] = {key: "/host"}
+                    with self.assertRaisesRegex(ValueError, "session endpoints"):
+                        resolve_profile(dict(profile="browser"), runtime)
+
+    def test_orphan_cleanup_never_targets_host_runtime(self):
+        from ncu import stop_session
+        with patch("ncu.request", side_effect=FileNotFoundError), patch("ncu.os.pidfd_open") as pidfd:
+            with self.assertRaisesRegex(ValueError, "private NCU runtime"):
+                stop_session(f"/run/user/{os.getuid()}/session.json", allow_missing=True)
+            pidfd.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

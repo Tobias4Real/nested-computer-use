@@ -5,9 +5,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class Client:
-    def __init__(self, session):
+    def __init__(self, session=None):
         self.process = subprocess.Popen(
-            [str(ROOT / "ncu"), "mcp", "--session", str(session)],
+            [str(ROOT / "ncu"), "mcp"] + (["--session", str(session)] if session else []),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,

@@ -3,9 +3,28 @@ name: nested-computer-use
 description: Control applications inside an isolated labwc Wayland session using the nested_computer_use MCP bridge, including Blender screenshots, typing and modifier drags. Use for this bridge, not host desktop automation.
 ---
 
-Read the session manifest selected in the MCP configuration. Every app and window
-must belong to that session. Never substitute the host display, uinput, X11 tools,
-portals, or another Computer Use server if this bridge fails.
+With the default manifest-free MCP registration, create a headless desktop using
+`create_session(name, request_id, owner?, task?, width?, height?)`. Keep the same
+request ID when retrying creation. Record the returned stable `session_id` and
+pass it to every observation and input tool; there is no current session.
+Use `list_sessions` / `get_session` to inspect lifecycle and ownership. A stopped
+or failed session stays that way; never silently substitute a new desktop.
+`launch_app(session_id, argv?, profile?)` uses the private environment. A successful
+process launch does not establish window/application readiness; observe next.
+Named launch profiles can isolate application-specific profile/socket directories.
+
+Creation and launch never open a viewer. Use `request_help(session_id, message)`
+to set Needs attention; only the user opens `ncu manager` and chooses what to
+watch. Selecting a session is observational; explicit Take control / Return to
+agent changes ownership. Closing the manager leaves sessions running.
+`stop_session` terminates session applications; `cleanup_session` explicitly
+removes terminated runtime artifacts. Leave desktops available for inspection
+unless the task calls for stopping them.
+
+With `ncu mcp --session PATH`, tools retain their original fixed-session schemas
+without `session_id`. Every app/window belongs to that manifest. Never substitute
+the host display, uinput, X11 tools, portals, or another Computer Use server if
+this bridge fails.
 
 Use `list_apps` to identify the app. Prefer the returned session-qualified
 `window_id` if multiple windows share an app ID. `get_app_state` returns an output
@@ -36,8 +55,8 @@ controls. The headless preview streams GPU/shared-memory buffers. Take control
 grants the user manual mouse/keyboard access and rejects agent input; focus loss
 releases manual input. Return to agent explicitly resumes agent access.
 
-If native capture times out while the preview is hidden, use an explicitly
-launched headless session with its local interactive preview. Switching backends
+If a legacy native nested session stops delivering frames while hidden, report
+the capture failure. New agent desktops already use headless rendering. Switching backends
 requires a new session; do not redirect an existing manifest. On a bridge or
 compositor failure, report the error and restart an isolated session when the
 task authorizes it. Launch apps with `ncu launch --session ... -- COMMAND` to

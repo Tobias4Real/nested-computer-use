@@ -11,6 +11,10 @@ UID and filesystem.
   supervisor, and local Unix socket service. The supervisor owns the compositor,
   private runtime/D-Bus environment, helper process, and launched applications.
   A `session.json` manifest identifies the session and its actual endpoints.
+- `src/broker.py` persists the session registry, creates headless supervisors,
+  routes explicit session IDs, and resolves local application launch profiles.
+  `src/mcp.py` handles concurrent stdio calls with a queue per session and
+  enqueue epochs; `ncu mcp --session` retains the fixed-session adapter.
 - `src/schemas.py` defines MCP tools and argument validation. `src/bridge.py`
   implements them, serializes actions across clients, tracks observations, and
   exchanges newline-delimited JSON with the persistent C helper.
@@ -25,9 +29,14 @@ UID and filesystem.
 - `src/preview.py` launches the GTK viewer in `src/preview.c`. The viewer has its
   own authorized Wayland connection for capture and manual input, independent
   of agent RPC serialization. It uses DMA-BUF with shared-memory fallback.
+  `src/manager.inc.c` embeds that viewer in a single session-manager window.
+  Retired viewer contexts retain their buffers until GTK releases the textures.
 
 ## Invariants to preserve
 
+- Broker-created sessions are headless. Viewing never changes ownership; only
+  explicit takeover/return does. Help requests only set attention status.
+  Never add a mutable current session to the agent API.
 - Launch applications through `ncu launch` using the selected session's
   environment. Never fall back to host automation or silently replace a failed
   session. Ordinary application clients must not gain privileged protocols.

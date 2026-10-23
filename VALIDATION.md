@@ -1,5 +1,30 @@
 # Validation record — 2026-10-23
 
+## Background sessions and session manager
+
+`./scripts/build-client.sh`, the unit checks, and `./scripts/validate.sh` passed
+with fresh isolated sessions. No compositor protocol change was needed.
+Background-session integration verifies concurrent retry-safe creation, durable
+IDs across broker restart, manifest-free MCP routing, cross-session concurrency,
+limits, launch-profile directories, and distinct process/window readiness.
+Killing an MCP frontend cancels its active input and leaves other desktops alone.
+
+The manager runs inside a disposable headless test host. Checks cover its empty
+initial selection, observing without takeover, attention without focus/selection
+changes, explicit takeover, switching without returning ownership, standalone
+preview contention, display scaling versus output resizing, and closing without
+stopping applications. Failed input helpers leave their desktops viewable for
+manual inspection. Compositor crashes retain failed records; explicit stop and
+cleanup terminate application descendants and preserve creation retry keys.
+
+The existing preview, Blender navigation, pointer lock, input timing, scale,
+Unicode/Helium typing, AT-SPI, native isolation, queued cancellation and process
+failure checks pass. The final full-suite log is
+`build/background-final-validation.log`; manager screenshots and results are in
+`build/validation/background-sessions/`. The skill metadata validator also passed.
+
+## Earlier input validation — 2026-10-23
+
 `./scripts/build.sh`, `/usr/bin/python3 tests/unit.py` (11 tests), and
 `./scripts/validate.sh` passed with fresh isolated sessions. The optional Helium
 regression was skipped because Helium and/or `wl-paste` was unavailable.
@@ -167,8 +192,9 @@ are diagnostic records, not reusable defaults after a reboot.
   tested build has none.
 - The local control service trusts same-UID clients. Apps share the user's
   filesystem. This is not a sandbox for hostile apps or a formal security proof.
-- The headless preview is deliberately view-only. Manual mode pauses its agent;
-  use the native backend when interactive manual control is needed.
+- Each session allows one preview connection. Manager selection observes only;
+  manual input requires explicit Take control, and preview contention requires
+  closing the existing viewer before reconnecting.
 - The host compositor may throttle hidden native windows. Capture reports an
   explicit timeout in that case; headless rendering is an explicit new-session
   option, never an automatic reroute of an existing MCP session.

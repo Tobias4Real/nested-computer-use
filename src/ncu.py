@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Launch isolated labwc sessions and expose them through stdio MCP."""
 
-import argparse, atexit, queue, json, os, select, shutil, signal, socket, socketserver, stat, subprocess, sys, threading, time, uuid
+import argparse, atexit, json, os, select, shutil, signal, socket, socketserver, stat, subprocess, sys, threading, time, uuid
 from pathlib import Path
 from bridge import Bridge
-from schemas import TOOLS
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 TOOL_CALL_TIMEOUT_SEC = 140
+PROTECTED_APP_ENV = {
+    "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "LABWC_NCU_FD",
+    "LABWC_NCU_PREVIEW_FD", "NCU_WAYLAND_FD", "GDK_BACKEND",
+    "QT_QPA_PLATFORM", "SDL_VIDEODRIVER",
+}
 
 
 def read_session(path):
@@ -43,145 +48,12 @@ def request(path, payload):
         return json.loads(line)
 
 
-def stdio(path):
-    # Read continuously so EOF/cancellation revokes an action even during a long drag.
-    incoming = queue.Queue()
-    lock = threading.Lock()
-    active = None
-    closed = False
-    cancelled = set()
-
-    def reader():
-        nonlocal closed
-        try:
-            for line in sys.stdin:
-                try:
-                    q = json.loads(line)
-                except ValueError:
-                    incoming.put(None)
-                    continue
-                if not isinstance(q, dict):
-                    incoming.put({"_invalid_request": True})
-                    continue
-                if q.get("method") == "notifications/cancelled":
-                    ident = q.get("params", {}).get("requestId")
-                    with lock:
-                        cancelled.add(ident)
-                        revoke = active == ident
-                    if revoke:
-                        request(path, dict(op="mode", mode="manual"))
-                    continue
-                if q.get("method") == "tools/call":
-                    try:
-                        q["_ncu_epoch"] = request(path, dict(op="status")).get("epoch")
-                    except Exception:
-                        pass
-                incoming.put(q)
-        finally:
-            with lock:
-                closed = True
-                revoke = active is not None
-            if revoke:
-                try:
-                    request(path, dict(op="mode", mode="manual"))
-                except Exception:
-                    pass
-            incoming.put(StopIteration)
-
-    threading.Thread(target=reader, daemon=True).start()
-    while True:
-        q = incoming.get()
-        if q is StopIteration:
-            break
-        ident = None
-        try:
-            if q is None:
-                print(
-                    json.dumps(
-                        dict(
-                            jsonrpc="2.0",
-                            id=None,
-                            error=dict(code=-32700, message="Parse error"),
-                        )
-                    ),
-                    flush=True,
-                )
-                continue
-            if (
-                q.get("_invalid_request")
-                or q.get("jsonrpc") != "2.0"
-                or not isinstance(q.get("method"), str)
-            ):
-                print(
-                    json.dumps(
-                        dict(
-                            jsonrpc="2.0",
-                            id=q.get("id"),
-                            error=dict(code=-32600, message="Invalid Request"),
-                        )
-                    ),
-                    flush=True,
-                )
-                continue
-            ident = q.get("id")
-            method = q.get("method")
-            params = q.get("params", {})
-            if ident is None:
-                continue
-            if method == "initialize":
-                versions = ["2024-11-05", "2025-03-26", "2025-06-18"]
-                v = params.get("protocolVersion")
-                r = dict(
-                    protocolVersion=v if v in versions else versions[-1],
-                    capabilities={"tools": {"listChanged": False}},
-                    serverInfo={"name": "nested-computer-use", "version": "0.1.0"},
-                    instructions="Control only the manifest session. Use get_app_state before coordinate actions. F12/local ncu mode provides takeover. Screenshots use output pixels.",
-                )
-            elif method == "ping":
-                r = {}
-            elif method == "tools/list":
-                r = dict(tools=TOOLS)
-            elif method == "tools/call":
-                with lock:
-                    if closed or ident in cancelled:
-                        raise RuntimeError(
-                            "MCP request cancelled/disconnected before dispatch"
-                        )
-                    active = ident
-                try:
-                    r = request(
-                        path,
-                        dict(
-                            op="call",
-                            name=params["name"],
-                            arguments=params.get("arguments", {}),
-                            expected_epoch=q.get("_ncu_epoch"),
-                        ),
-                    )
-                finally:
-                    with lock:
-                        active = None
-            else:
-                print(
-                    json.dumps(
-                        dict(
-                            jsonrpc="2.0",
-                            id=ident,
-                            error=dict(code=-32601, message="Method not found"),
-                        )
-                    ),
-                    flush=True,
-                )
-                continue
-            result = dict(jsonrpc="2.0", id=ident, result=r)
-        except Exception as e:
-            result = dict(
-                jsonrpc="2.0", id=ident, error=dict(code=-32603, message=str(e))
-            )
-        print(json.dumps(result), flush=True)
+def stdio(path=None):
+    from mcp import stdio as run
+    run(path)
 
 
-def launch_app(session, command):
+def launch_app(session, command, cwd=None, extra_env=None):
     env = os.environ.copy()
     for k in (
         "DISPLAY",
@@ -192,12 +64,16 @@ def launch_app(session, command):
         "AT_SPI_BUS_ADDRESS",
     ):
         env.pop(k, None)
+    if PROTECTED_APP_ENV.intersection(extra_env or {}):
+        raise ValueError("Profile cannot override session endpoints/backends")
     env.update(session["app_env"])
+    env.update(extra_env or {})
     log = open(
         Path(session["runtime"]) / f"app-{time.time_ns()}.log", "ab", buffering=0
     )
     p = subprocess.Popen(
         command,
+        cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=log,
@@ -209,7 +85,16 @@ def launch_app(session, command):
     return p
 
 
-def serve(runtime, backend, width, height, host):
+def application_returncode(process):
+    # Observe exits without reaping the group leader. Keeping that PID reserved
+    # prevents a later stop from signalling an unrelated reused process group.
+    info = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if info is None:
+        return None
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+
+
+def serve(runtime, backend, width, height, host, metadata=None):
     for binary in (ROOT / "build/labwc/labwc", ROOT / "build/ncu-wayland"):
         if not os.access(binary, os.X_OK):
             raise RuntimeError(f"Missing executable {binary}; run scripts/build.sh")
@@ -295,14 +180,42 @@ def serve(runtime, backend, width, height, host):
     )
     pair[1].close()
     children = []
+    child_info = []
+    lifecycle = {"state": "running"}
+    cleanup_lock = threading.Lock()
+    cleaned = False
+
+    def save_lifecycle():
+        tmp = runtime / "lifecycle.tmp"
+        tmp.write_text(json.dumps(lifecycle) + "\n")
+        os.replace(tmp, runtime / "lifecycle.json")
 
     def cleanup():
+        nonlocal cleaned
+        with cleanup_lock:
+            save_lifecycle()
+            if not cleaned:
+                cleanup_children()
+                cleaned = True
+
+    def cleanup_children():
+        # Unreaped launch processes reserve group IDs, including exited leaders.
+        # Signal groups before reaping, and run this cleanup only once.
         for p in children:
-            if p.poll() is None:
-                try:
-                    os.killpg(p.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 2
+        while any(application_returncode(p) is None for p in children) and time.monotonic() < deadline:
+            time.sleep(.02)
+        for p in children:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for p in children:
+            p.wait()
         for p in (helper, compositor, bus):
             if p.poll() is None:
                 p.terminate()
@@ -311,10 +224,12 @@ def serve(runtime, backend, width, height, host):
                 p.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 p.kill()
+                p.wait()
 
     atexit.register(cleanup)
 
     def stop(signum, frame):
+        lifecycle["state"] = "stopped"
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
@@ -353,7 +268,10 @@ def serve(runtime, backend, width, height, host):
     )
     session = dict(
         schema=1,
-        id=sid,
+        id=(metadata or {}).get("id", sid),
+        name=(metadata or {}).get("name", sid),
+        owner=(metadata or {}).get("owner", "local"),
+        task=(metadata or {}).get("task", ""),
         runtime=str(runtime),
         host_wayland_socket=host,
         wayland_socket=wl,
@@ -400,6 +318,8 @@ def serve(runtime, backend, width, height, host):
             try:
                 q = json.loads(self.rfile.readline(MAX_REQUEST_BYTES))
                 op = q.get("op")
+                if lifecycle["state"] != "running" and op not in ("stop", "applications", "status"):
+                    raise RuntimeError("Session is not running")
                 if op == "call":
                     threading.Thread(target=watch_disconnect, daemon=True).start()
                 if op == "call":
@@ -407,6 +327,8 @@ def serve(runtime, backend, width, height, host):
                         q["name"], q.get("arguments", {}), q.get("expected_epoch")
                     )
                 elif op == "status":
+                    if lifecycle["state"] != "running":
+                        raise RuntimeError(lifecycle.get("error", "Session stopped"))
                     r = bridge.metadata(bridge.status())
                 elif op == "window":
                     if q.get("action") not in ("activate", "maximize", "minimize"):
@@ -438,9 +360,27 @@ def serve(runtime, backend, width, height, host):
                         or not all(isinstance(s, str) for s in command)
                     ):
                         raise ValueError("Expected command array")
-                    p = launch_app(session, command)
-                    children.append(p)
-                    r = dict(pid=p.pid)
+                    with cleanup_lock:
+                        if lifecycle["state"] != "running":
+                            raise RuntimeError("Session is not running")
+                        p = launch_app(session, command, q.get("cwd"), q.get("env"))
+                        children.append(p)
+                        info = dict(pid=p.pid, argv=command, cwd=q.get("cwd"), started_at=time.time())
+                        child_info.append(info)
+                    r = dict(**info, process_started=True, window_appeared=None,
+                             readiness="process_started; observe to establish window/application readiness")
+                elif op == "applications":
+                    with cleanup_lock:
+                        r = dict(state=lifecycle["state"], applications=[dict(info, returncode=p.returncode if cleaned else application_returncode(p)) for info, p in zip(child_info, children)])
+                elif op == "stop":
+                    lifecycle["state"] = "stopped"
+                    try:
+                        bridge.rpc("mode", agent=False)
+                    except Exception:
+                        pass
+                    cleanup()
+                    r = dict(stopped=True)
+                    threading.Thread(target=server.shutdown, daemon=True).start()
                 else:
                     raise ValueError("Unknown local operation")
             except Exception as e:
@@ -455,15 +395,157 @@ def serve(runtime, backend, width, height, host):
         daemon_threads = True
 
     with Server(session["bridge_socket"], Handler) as server:
-        (runtime / "session.json").write_text(json.dumps(session, indent=2) + "\n")
+        manifest_tmp = runtime / "session.tmp"
+        manifest_tmp.write_text(json.dumps(session, indent=2) + "\n")
+        os.replace(manifest_tmp, runtime / "session.json")
+        def monitor():
+            while lifecycle["state"] == "running":
+                failed = next((name for name, proc in (("compositor", compositor), ("helper", helper), ("bus", bus)) if proc.poll() is not None), None)
+                if failed:
+                    with cleanup_lock:
+                        lifecycle.update(state="failed", error=f"Session {failed} exited", viewable=failed != "compositor")
+                        save_lifecycle()
+                    # Losing input/AT-SPI must not close a desktop that a human
+                    # can still inspect. Helper disconnect already revokes input.
+                    if failed == "compositor":
+                        cleanup()
+                    else:
+                        try:
+                            bridge.rpc("mode", agent=False)
+                        except Exception:
+                            pass
+                    return
+                time.sleep(.2)
+        threading.Thread(target=monitor, daemon=True).start()
         server.serve_forever(poll_interval=0.2)
+
+
+def start_session(backend="headless", width=1280, height=800, preview=False, runtime=None, metadata=None):
+    host = os.environ.get("WAYLAND_DISPLAY", "")
+    host_runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if host and not os.path.isabs(host):
+        host = os.path.join(host_runtime, host)
+    if backend == "wayland" and (
+        not os.path.isabs(host) or not Path(host).is_socket()
+    ):
+        raise ValueError(
+            "An existing absolute host Wayland socket is required for the preview"
+        )
+    if not 320 <= width <= 7680 or not 240 <= height <= 4320:
+        raise ValueError("Invalid dimensions")
+    runtime = Path(runtime) if runtime else Path("/tmp") / f"ncu-{os.getuid()}-{uuid.uuid4().hex[:12]}"
+    (ROOT / "build").mkdir(exist_ok=True)
+    log = open(ROOT / "build/launcher.log", "ab", buffering=0)
+    proc = subprocess.Popen(
+        [
+            "/usr/bin/python3",
+            __file__,
+            "_serve",
+            str(runtime),
+            backend,
+            str(width),
+            str(height),
+            host,
+            json.dumps(metadata or {}),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=log,
+        start_new_session=True,
+    )
+    log.close()
+    for _ in range(200):
+        if (runtime / "session.json").exists():
+            if preview:
+                log = open(ROOT / "build/launcher.log", "ab", buffering=0)
+                subprocess.Popen(
+                    [
+                        "/usr/bin/python3",
+                        str(ROOT / "src/preview.py"),
+                        str(runtime / "session.json"),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=log,
+                    start_new_session=True,
+                )
+                log.close()
+            return runtime / "session.json"
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"Session failed; see {runtime}/labwc.log and build/launcher.log"
+            )
+        time.sleep(0.05)
+    proc.terminate()
+    raise RuntimeError("Session startup timeout")
+
+
+def stop_session(path, allow_missing=False):
+    """Stop via the supervisor, or reap an orphaned private environment."""
+    try:
+        r = request(path, dict(op="stop"))
+        if r.get("isError"):
+            raise RuntimeError(r["content"][0]["text"])
+        return
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass
+    import re
+    runtime = Path(path).resolve().parent
+    if runtime.parent != Path("/tmp") or not re.fullmatch(r"ncu-" + str(os.getuid()) + r"-[0-9a-f]{12,32}", runtime.name):
+        raise ValueError("Refusing orphan cleanup outside a private NCU runtime")
+    if not Path(path).exists() and not allow_missing:
+        raise ValueError("Session manifest does not exist")
+    manifest = read_session(path) if Path(path).exists() else None
+    if runtime.exists():
+        from broker import private_dir
+        private_dir(runtime)
+    if manifest:
+        # If the recorded supervisor is alive, a broken endpoint is an error;
+        # never kill a recorded PID without authenticating its live identity.
+        from broker import process_matches
+        if process_matches(manifest["supervisor_pid"], runtime):
+            raise RuntimeError("Supervisor is alive but its service is unavailable")
+    marker = b"XDG_RUNTIME_DIR=" + str(runtime).encode()
+    handles = []
+    # pidfds pin identities across TERM/wait/KILL. Only processes with this
+    # exact private runtime in their environment are eligible for orphan cleanup.
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        fd = None
+        try:
+            fd = os.pidfd_open(int(proc.name))
+            if proc.stat().st_uid == os.getuid() and marker in (proc / "environ").read_bytes().split(b"\0"):
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                handles.append(fd)
+                fd = None
+        except (ProcessLookupError, PermissionError, FileNotFoundError):
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+    if handles:
+        deadline = time.monotonic() + 2
+        remaining = list(handles)
+        while remaining and time.monotonic() < deadline:
+            ready, _, _ = select.select(remaining, [], [], max(0, deadline - time.monotonic()))
+            remaining = [fd for fd in remaining if fd not in ready]
+        for fd in remaining:
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for fd in handles:
+            os.close(fd)
+    if runtime.exists():
+        (runtime / "lifecycle.json").write_text(json.dumps(dict(state="stopped")) + "\n")
 
 
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
     start = sub.add_parser("start")
-    start.add_argument("--backend", choices=["wayland", "headless"], default="wayland")
+    start.add_argument("--backend", choices=["wayland", "headless"], default="headless")
     start.add_argument("--preview", action="store_true")
     start.add_argument("--width", type=int, default=1280)
     start.add_argument("--height", type=int, default=800)
@@ -473,6 +555,18 @@ def main():
     hidden.add_argument("width", type=int)
     hidden.add_argument("height", type=int)
     hidden.add_argument("host")
+    hidden.add_argument("metadata", nargs="?", default="{}")
+    sub.add_parser("_broker")
+    rpc_parser = sub.add_parser("_manager-rpc")
+    rpc_parser.add_argument("payload")
+    sub.add_parser("manager")
+    sub.add_parser("sessions")
+    config = sub.add_parser("broker-config")
+    config.add_argument("--limit", type=int)
+    config.add_argument("--notifications", choices=["on", "off"])
+    managed = sub.add_parser("broker-call")
+    managed.add_argument("name")
+    managed.add_argument("--args", default="{}")
     for name in (
         "status",
         "mcp",
@@ -484,7 +578,7 @@ def main():
         "resize",
     ):
         s = sub.add_parser(name)
-        s.add_argument("--session", required=True)
+        s.add_argument("--session", required=name != "mcp")
         if name == "preview":
             s.add_argument("--shm", action="store_true", help="Use raw shared-memory buffers instead of DMA-BUF")
             s.add_argument("--fullscreen", action="store_true")
@@ -506,61 +600,49 @@ def main():
             )
     a = p.parse_args()
     if a.cmd == "start":
-        host = os.environ.get("WAYLAND_DISPLAY", "")
-        host_runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-        if host and not os.path.isabs(host):
-            host = os.path.join(host_runtime, host)
-        if a.backend == "wayland" and (
-            not os.path.isabs(host) or not Path(host).is_socket()
-        ):
-            raise ValueError(
-                "An existing absolute host Wayland socket is required for the preview"
-            )
-        if not 320 <= a.width <= 7680 or not 240 <= a.height <= 4320:
-            raise ValueError("Invalid dimensions")
-        runtime = Path("/tmp") / f"ncu-{os.getuid()}-{uuid.uuid4().hex[:12]}"
-        log = open(ROOT / "build/launcher.log", "ab", buffering=0)
-        proc = subprocess.Popen(
-            [
-                "/usr/bin/python3",
-                __file__,
-                "_serve",
-                str(runtime),
-                a.backend,
-                str(a.width),
-                str(a.height),
-                host,
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=log,
-            start_new_session=True,
-        )
-        for _ in range(200):
-            if (runtime / "session.json").exists():
-                if a.preview:
-                    subprocess.Popen(
-                        [
-                            "/usr/bin/python3",
-                            str(ROOT / "src/preview.py"),
-                            str(runtime / "session.json"),
-                        ],
-                        stdin=subprocess.DEVNULL,
-                        stdout=log,
-                        stderr=log,
-                        start_new_session=True,
-                    )
-                print(runtime / "session.json")
-                return
-            if proc.poll() is not None:
-                raise RuntimeError(
-                    f"Session failed; see {runtime}/labwc.log and build/launcher.log"
-                )
-            time.sleep(0.05)
-        proc.terminate()
-        raise RuntimeError("Session startup timeout")
+        print(start_session(a.backend, a.width, a.height, a.preview))
     elif a.cmd == "_serve":
-        serve(a.runtime, a.backend, a.width, a.height, a.host)
+        serve(a.runtime, a.backend, a.width, a.height, a.host, json.loads(a.metadata))
+    elif a.cmd == "_manager-rpc":
+        from broker import broker_request
+        print(json.dumps(broker_request(json.loads(a.payload))))
+    elif a.cmd == "_broker":
+        from broker import serve_broker
+        serve_broker()
+    elif a.cmd in ("sessions", "broker-call", "manager", "broker-config"):
+        from broker import broker_request, state_dir, private_dir, ensure_broker
+        if a.cmd == "broker-config":
+            private_dir(state_dir())
+            path = state_dir() / "config.json"
+            config = json.loads(path.read_text()) if path.exists() else {}
+            if a.limit is not None:
+                if a.limit < 1:
+                    raise ValueError("Session limit must be positive")
+                config["session_limit"] = a.limit
+            if a.notifications:
+                config["notify_attention"] = a.notifications == "on"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(config, indent=2) + "\n")
+            os.replace(tmp, path)
+            print(json.dumps(config, indent=2))
+        elif a.cmd == "manager":
+            import fcntl
+            from broker import broker_dir
+            ensure_broker()
+            manager_lock = open(broker_dir() / "manager.lock", "a")
+            try:
+                fcntl.flock(manager_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("NCU session manager is already open", file=sys.stderr)
+                return
+            os.set_inheritable(manager_lock.fileno(), True)
+            os.execv(str(ROOT / "build/ncu-preview"), [str(ROOT / "build/ncu-preview"), "--manager", str(ROOT / "ncu")])
+        else:
+            r = broker_request(dict(op="call", name="list_sessions" if a.cmd == "sessions" else a.name,
+                                    arguments={} if a.cmd == "sessions" else json.loads(a.args)))
+            print(json.dumps(r, indent=2))
+            if r.get("isError"):
+                sys.exit(1)
     elif a.cmd == "mcp":
         stdio(a.session)
     elif a.cmd == "preview":
@@ -569,13 +651,7 @@ def main():
                 *["--" + flag for flag in ("shm", "fullscreen", "minimized") if getattr(a, flag)]]
         )
     elif a.cmd == "stop":
-        m = read_session(a.session)
-        # Authenticate live service before using its recorded PID; never kill by stale PID alone.
-        request(a.session, dict(op="status"))
-        cmdline = Path(f'/proc/{m["supervisor_pid"]}/cmdline').read_bytes()
-        if str(Path(a.session).parent).encode() not in cmdline:
-            raise RuntimeError("Supervisor identity mismatch")
-        os.kill(m["supervisor_pid"], signal.SIGTERM)
+        stop_session(a.session)
     else:
         q = dict(op=a.cmd)
         if a.cmd == "mode":
