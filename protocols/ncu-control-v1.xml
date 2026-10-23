@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="ncu_control_v1">
   <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
-  <interface name="ncu_control_v1" version="4">
+  <interface name="ncu_control_v1" version="5">
     <description summary="Private nested session input lease">
       Available to the inherited agent connection and one UID-authenticated preview.
       Mode 0 is manual,
@@ -33,8 +33,9 @@
     <event name="role" since="3"><arg name="preview" type="uint" summary="0 agent, 1 preview"/></event>
     <event name="pointer_lock" since="4">
       <description summary="Application pointer lock and restored cursor position">
-        Sent only to the armed preview, initially on arm and when the active
-        application constraint changes. locked is 1 for a pointer lock, otherwise
+        Sent to the armed preview and, since version 5, the agent, initially
+        on arm or get_pointer and when the active
+        application constraint or cursor position changes. locked is 1 for a pointer lock, otherwise
         0. Coordinates are fixed-point screenshot pixels on the session output,
         after applying any application cursor-position hint on unlock. These
         events describe compositor state, not completion of application work.
@@ -46,5 +47,11 @@
       <arg name="x" type="fixed"/>
       <arg name="y" type="fixed"/>
     </event>
+    <request name="get_pointer" since="5">
+      <description summary="Refresh epoch-scoped pointer state without an input lease">
+        Replies with pointer_lock for the current epoch. Confinement is not locking.
+        Coordinates are screenshot pixels; invalidate cached state on state events.
+      </description>
+    </request>
   </interface>
 </protocol>

@@ -1,4 +1,33 @@
-# Validation record — 2026-10-22
+# Validation record — 2026-10-23
+
+`./scripts/build.sh`, `/usr/bin/python3 tests/unit.py` (11 tests), and
+`./scripts/validate.sh` passed with fresh isolated sessions. The optional Helium
+regression was skipped because Helium and/or `wl-paste` was unavailable.
+The compositor patch reverse-checks against the patched pinned checkout; unit
+checks verify the committed control XML matches its patch copy and SHA-256 pin.
+The helper now requires control protocol v5; existing sessions must be restarted.
+
+The new native Wayland event receiver verifies pointer lock activation and
+unlock, cursor-position hint restoration, unlocked and locked relative motion
+at scales 1 and 2, confinement without locking, and rejection of positioned
+click/scroll/drag before application button or axis events. Test-only supervisor
+instrumentation bypasses bridge validation to verify the helper independently
+rejects locked absolute positioning and stale-epoch absolute/relative movement.
+
+Application key events verify the 150 ms default, explicit 1 ms and 300 ms holds,
+modifier ordering, duration bounds, and fast batched text entry. Takeover,
+resize, MCP cancellation and disconnect interrupt a 10,000 ms modified key hold
+with an active pointer lock. Tests verify application unlock, key/modifier
+release, current-epoch pointer metadata, stale observation refusal, and that
+queued stale keypresses never reach the application.
+
+Full validation also covers preview DMA-BUF/shared-memory rendering, Blender
+navigation and pointer locks, text delivery and receiver timeouts, accessibility,
+native isolation, cancellation, and process-failure recovery. Logs and event
+artifacts are in `build/validation/input-*.json*`, `input-build.log`, and
+`input-full-validation.log`.
+
+## Previous validation — 2026-10-22
 
 Bundled static dependencies: `./scripts/build.sh` passed in a Fedora 44 container
 without wlroots or libsfdo runtime/development packages. The existing build

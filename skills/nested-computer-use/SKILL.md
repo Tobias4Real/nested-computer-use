@@ -18,7 +18,14 @@ The `stable` observation flag is a sampling heuristic, not proof of task complet
 For Blender, use `drag` with `mouse_button: "middle"` to orbit, add
 `modifiers: ["shift"]` to pan, or `["ctrl"]` to zoom. `press_key` accepts chords
 such as `ctrl+a` and XKB names such as `Return`, `F2`, and `KP_0`. `type_text`
-types Unicode literally. The tested Blender 5.2 build exposes no AT-SPI tree;
+types Unicode literally on its fast batch path. `press_key` holds keys and
+modifiers for integer `duration_ms` (1–10,000, default 150 ms).
+
+Observations include compositor `pointer` state (`locked`, screenshot-pixel
+`x`/`y`, and `epoch`). After takeover or resize, observe again. Use
+`mouse_move` with screenshot-pixel `dx`/`dy` to move without a held button,
+including while locked. Absolute click, scroll and drag positioning is rejected
+while locked. Confinement alone permits absolute positioning. The tested Blender 5.2 build exposes no AT-SPI tree;
 use screenshots. For supported GTK applications, use only element references
 from the latest observation; an action invalidates the previous references.
 

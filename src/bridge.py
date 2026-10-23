@@ -85,6 +85,7 @@ class Bridge:
             epoch=st["epoch"],
             windows=[dict(w, window_id=self.window_id(w)) for w in st["windows"]],
             outputs=st["outputs"],
+            pointer=st.get("pointer"),
             text_barrier_pending=st.get("text_barrier_pending", False),
             held_input=dict(
                 keys=sorted(self.keys),
@@ -222,7 +223,16 @@ class Bridge:
         self.keys.clear()
         self.modifiers = 0
 
-    def chord(self, key, epoch):
+    def wait(self, seconds, epoch):
+        deadline = time.monotonic() + seconds
+        while True:
+            self.check(self.status(), epoch)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 0.01))
+
+    def chord(self, key, epoch, duration_ms=150):
         parts = key.split("+")
         mask = 0
         modmap = {"shift": 1, "ctrl": 4, "control": 4, "alt": 8, "super": 64}
@@ -233,7 +243,7 @@ class Bridge:
         resolved = self.rpc("resolve", key=parts[-1])
         self.mods(mask | resolved["modifiers"], epoch)
         self.key(resolved["code"], 1, epoch)
-        time.sleep(0.012)
+        self.wait(duration_ms / 1000, epoch)
         self.key(resolved["code"], 0, epoch)
         self.mods(0, epoch)
 
@@ -387,7 +397,7 @@ class Bridge:
                         )
                     self.check(self.status(), epoch)
                 else:
-                    coordinate = name in ("click", "drag", "scroll")
+                    coordinate = name in ("click", "drag", "scroll", "mouse_move")
                     if coordinate:
                         output = self.status()["outputs"]
                         observed = self.observations.get(w["id"])
@@ -405,7 +415,12 @@ class Bridge:
                             raise ValueError(
                                 "Missing/stale screenshot (resize or takeover); call get_app_state"
                             )
-                        points = (
+                        pointer = self.status().get("pointer")
+                        if name != "mouse_move" and pointer and pointer["locked"]:
+                            raise ValueError(
+                                "Pointer locked; use mouse_move(dx, dy) for relative movement"
+                            )
+                        points = [] if name == "mouse_move" else (
                             [("from_x", "from_y"), ("to_x", "to_y")]
                             if name == "drag"
                             else [("x", "y")]
@@ -427,7 +442,9 @@ class Bridge:
                     button = {"left": 272, "right": 273, "middle": 274}[
                         args.get("mouse_button", "left")
                     ]
-                    if name == "click":
+                    if name == "mouse_move":
+                        self.emit("relative", epoch, dx=args["dx"], dy=args["dy"])
+                    elif name == "click":
                         self.emit("move", epoch, x=args["x"], y=args["y"])
                         self.mods(mask, epoch)
                         for _ in range(args.get("click_count", 1)):
@@ -465,7 +482,7 @@ class Bridge:
                             steps=steps,
                         )
                     elif name == "press_key":
-                        self.chord(args["key"], epoch)
+                        self.chord(args["key"], epoch, args.get("duration_ms", 150))
                     elif name == "type_text":
                         text_delivery = self.type_text(
                             args["text"], epoch, text_deadline

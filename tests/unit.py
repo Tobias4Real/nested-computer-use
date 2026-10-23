@@ -164,6 +164,34 @@ class Isolation(unittest.TestCase):
                 bridge.type_text("queued", 7, deadline=120)
         bridge.emit.assert_not_called()
 
+    def test_key_duration_contract(self):
+        schema = BY_NAME["press_key"]["inputSchema"]
+        self.assertEqual(schema["properties"]["duration_ms"]["default"], 150)
+        for duration in (1, 150, 10000):
+            validate(schema, dict(app="a", key="shift+a", duration_ms=duration))
+        for duration in (0, 10001, 1.5, True, "150"):
+            with self.assertRaises(ValueError):
+                validate(schema, dict(app="a", key="a", duration_ms=duration))
+        bridge = Bridge(ROOT, {}, None)
+        bridge.rpc = MagicMock(return_value=dict(code=30, modifiers=0))
+        bridge.wait = MagicMock()
+        bridge.chord("shift+a", 7)
+        bridge.wait.assert_called_once_with(.15, 7)
+        self.assertFalse(bridge.keys)
+        self.assertEqual(bridge.modifiers, 0)
+
+    def test_control_protocol_artifacts(self):
+        import hashlib
+
+        xml = (ROOT / "protocols/ncu-control-v1.xml").read_text()
+        versions = json.loads((ROOT / "versions.json").read_text())
+        self.assertEqual(hashlib.sha256(xml.encode()).hexdigest(),
+                         versions["protocols"]["ncu-control-v1.xml"])
+        patch = (ROOT / "patches/labwc-0.9.6-ncu.patch").read_text()
+        section = patch.split("+++ b/protocols/ncu-control-v1.xml\n", 1)[1].split("diff --git", 1)[0]
+        self.assertEqual("".join(line[1:] + "\n" for line in section.splitlines()
+                                 if line.startswith("+")), xml)
+
     def test_no_host_socket_fallback(self):
         e = os.environ.copy()
         e.pop("NCU_WAYLAND_FD", None)

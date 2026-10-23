@@ -87,9 +87,16 @@ TOOLS = [
     ),
     tool(
         "press_key",
-        "Press an XKB key or chord, such as Return, ctrl+a, shift+F4, or KP_0.",
-        dict(app=APP, key=field("string", maxLength=128)),
+        "Hold an XKB key or chord for duration_ms (default 150 ms), such as Return or ctrl+a.",
+        dict(app=APP, key=field("string", maxLength=128),
+             duration_ms=field("integer", minimum=1, maximum=10000, default=150)),
         ["app", "key"],
+    ),
+    tool(
+        "mouse_move",
+        "Move without a held button by screenshot-pixel deltas, including while locked. Observe first.",
+        dict(app=APP, dx=N, dy=N),
+        ["app", "dx", "dy"],
     ),
     tool(
         "drag",

@@ -154,13 +154,17 @@ register it with `codex mcp add nested_computer_use -- /absolute/path/ncu mcp
 command, arguments and timeouts; it does not edit your user configuration.
 This follows the [official MCP configuration documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
 The server exposes `list_apps`, `get_app_state`, `click`, `type_text`, `press_key`,
-`drag`, `scroll`, `set_value` and `select_text`. The short usage skill is in
+`mouse_move`, `drag`, `scroll`, `set_value` and `select_text`. The short usage skill is in
 [`skills/nested-computer-use/SKILL.md`](skills/nested-computer-use/SKILL.md).
 
 ## Coordinates, observations and ownership
 
 `type_text` accepts up to 128,000 Unicode code points per call; `press_key`
-accepts a key/chord string up to 128 code points long. Typing sends at most 64
+accepts a key/chord string up to 128 code points long. Its integer `duration_ms`
+is 1–10,000 ms, default 150 ms for every application. Modifiers remain held
+through the keypress. Cancellation, disconnect, takeover or resize releases
+held keys and modifiers; long holds check revocation between short waits.
+This duration does not apply to `type_text`. Typing sends at most 64
 characters per batch, followed by a ping to the focused XDG application. The
 next batch waits for that application's matching pong. There is no fixed
 per-character sleep. Keymaps use 48 ordinary printable key positions, reserving
@@ -179,7 +183,7 @@ keyboard events and may trigger application actions. High per-key application
 cost can still make large inputs exceed the deadline.
 
 Run `./scripts/build.sh`, start a new session, and reconnect the MCP client to
-load the code and schemas. The helper requires NCU control interface v2 or later; the interactive preview
+load the code and schemas. The helper requires NCU control interface v5 or later; the interactive preview
 requires v3. Generated/example MCP configurations allow 150 seconds per
 tool call; update existing configurations to `tool_timeout_sec = 150` (larger
 existing values also work). Local tool-call connections allow 140 seconds,
@@ -197,8 +201,15 @@ timings, timeout behavior, and acknowledgement limits.
   window never reuses its handle. Recent app history and launching arbitrary
   host apps through `get_app_state` are not implemented.
 - Only one output, a normal transform and integer scale 1–3 are supported.
-  Resize or takeover invalidates prior coordinate/element observations. Relative
-  drag motion accounts for scale and supports Blender pointer locks.
+  Resize or takeover invalidates prior coordinate/element observations.
+  `pointer` metadata reports compositor `locked`, `x`, `y` and `epoch`; positions
+  are screenshot pixels. State refreshes on movement and constraint changes,
+  and is invalidated on epoch changes. `mouse_move(app, dx, dy)` moves without
+  holding a button, using screenshot-pixel deltas converted by output scale.
+  It supports locked and unlocked pointers. While locked, absolute positioning
+  (`click`, coordinate `scroll`, and drag start) fails before pressing buttons;
+  use `mouse_move`. Confinement alone does not forbid absolute positioning.
+  Relative drag motion also accounts for scale and supports Blender pointer locks.
 - Actions serialize across MCP clients. Their enqueue epoch is retained through
   queues. Compositor-side arming is revoked on every ownership transition.
   F12 in the native window or GTK preview toggles ownership and is consumed. The title

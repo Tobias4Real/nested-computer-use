@@ -6,6 +6,7 @@
 #include "wlr-virtual-pointer-unstable-v1.h"
 #include <errno.h>
 #include <json-c/json.h>
+#include <math.h>
 #include <png.h>
 #include <poll.h>
 #include <stdbool.h>
@@ -33,7 +34,8 @@ static struct xkb_context *xkb;
 static struct xkb_keymap *keymap;
 static char *default_keymap;
 static uint32_t epoch, mode;
-static bool armed;
+static bool armed, pointer_valid, pointer_locked;
+static double pointer_x, pointer_y;
 static uint32_t barrier_cookie, barrier_status;
 static bool barrier_pending;
 static json_object *protocols;
@@ -124,6 +126,7 @@ static void sync_display(void) {
     }
 }
 static void control_state(void *d, struct ncu_control_v1 *c, uint32_t m, uint32_t e) {
+    pointer_valid = false;
     mode = m;
     epoch = e;
     armed = false;
@@ -138,9 +141,17 @@ static void control_barrier(void *d, struct ncu_control_v1 *c, uint32_t cookie, 
     }
 }
 static void control_role(void *d, struct ncu_control_v1 *c, uint32_t preview) {}
+static void control_pointer(void *d, struct ncu_control_v1 *c, uint32_t e,
+                            uint32_t locked, wl_fixed_t x, wl_fixed_t y) {
+    if (e != epoch) return;
+    pointer_valid = true;
+    pointer_locked = locked;
+    pointer_x = wl_fixed_to_double(x);
+    pointer_y = wl_fixed_to_double(y);
+}
 static const struct ncu_control_v1_listener control_listener = {
     .state = control_state, .armed = control_armed,
-    .barrier_done = control_barrier, .role = control_role,
+    .barrier_done = control_barrier, .role = control_role, .pointer_lock = control_pointer,
 };
 static void geometry(void *d, struct wl_output *p, int32_t x, int32_t y, int32_t w, int32_t h,
                      int32_t sub, const char *make, const char *model, int32_t transform) {
@@ -228,9 +239,9 @@ static void global(void *d, struct wl_registry *r, uint32_t id, const char *i, u
     BIND(zwlr_virtual_pointer_manager_v1, pointer_manager, 2);
     BIND(zwp_virtual_keyboard_manager_v1, keyboard_manager, 1);
     if (!strcmp(i, "ncu_control_v1")) {
-        if (v < 2)
-            die("NCU control v2 required; rebuild labwc and start a new session");
-        control = wl_registry_bind(r, id, &ncu_control_v1_interface, 2);
+        if (v < 5)
+            die("NCU control v5 required; rebuild labwc and start a new session");
+        control = wl_registry_bind(r, id, &ncu_control_v1_interface, 5);
         ncu_control_v1_add_listener(control, &control_listener, NULL);
     }
     if (!strcmp(i, "zwlr_foreign_toplevel_manager_v1")) {
@@ -384,6 +395,15 @@ static json_object *status(void) {
     INT(r, "epoch", epoch);
     STR(r, "mode", mode ? "agent" : "manual");
     BOOL(r, "armed", armed);
+    json_object *p = NULL;
+    if (pointer_valid) {
+        p = obj();
+        INT(p, "epoch", epoch);
+        BOOL(p, "locked", pointer_locked);
+        ADD(p, "x", json_object_new_double(pointer_x));
+        ADD(p, "y", json_object_new_double(pointer_y));
+    }
+    ADD(r, "pointer", p);
     BOOL(r, "text_barrier_pending", barrier_pending);
     for (struct window *w = windows; w; w = w->next)
         if (w->proxy) {
@@ -450,6 +470,7 @@ static bool text_keycode(int64_t code) {
            (code >= 43 && code <= 53) || code == 57 || code == 15 || code == 28;
 }
 static json_object *command(json_object *q) {
+    ncu_control_v1_get_pointer(control);
     sync_display();
     const char *op = str(q, "op");
     if (!op)
@@ -566,16 +587,20 @@ static json_object *command(json_object *q) {
             zwlr_foreign_toplevel_handle_v1_activate(w->proxy, seat);
         }
     } else if (!strcmp(op, "move")) {
+        if (!pointer_valid || pointer_locked)
+            return error("absolute positioning unavailable while pointer locked; use mouse_move(dx, dy)");
         double x = json_object_get_double(get(q, "x")), y = json_object_get_double(get(q, "y"));
         if (x < 0 || y < 0 || x >= out->width || y >= out->height)
             return error("coordinates outside screenshot");
         zwlr_virtual_pointer_v1_motion_absolute(pointer, now_ms(), x, y, out->width, out->height);
         zwlr_virtual_pointer_v1_frame(pointer);
     } else if (!strcmp(op, "relative")) {
-        zwlr_virtual_pointer_v1_motion(
-            pointer, now_ms(),
-            wl_fixed_from_double(json_object_get_double(get(q, "dx")) / out->scale),
-            wl_fixed_from_double(json_object_get_double(get(q, "dy")) / out->scale));
+        double dx = json_object_get_double(get(q, "dx")) / out->scale;
+        double dy = json_object_get_double(get(q, "dy")) / out->scale;
+        if (!isfinite(dx) || !isfinite(dy) || fabs(dx) > 8388607 || fabs(dy) > 8388607)
+            return error("relative movement outside protocol bounds");
+        zwlr_virtual_pointer_v1_motion(pointer, now_ms(),
+                                      wl_fixed_from_double(dx), wl_fixed_from_double(dy));
         zwlr_virtual_pointer_v1_frame(pointer);
     } else if (!strcmp(op, "button")) {
         zwlr_virtual_pointer_v1_button(pointer, now_ms(), num(q, "button"), num(q, "state"));
