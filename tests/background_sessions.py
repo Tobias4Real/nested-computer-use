@@ -263,6 +263,14 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
             os.kill(compositor, signal.SIGCONT)
         wait(lambda: call("get_session", session_id=sid3)["state"] == "stopped", "stop from manager during stalled setup")
         passed("Paused compositor setup times out; switching sessions and requesting Stop remain responsive")
+        # Focus loss used to replace the stopped-state message with fabricated
+        # agent ownership and 0x0 dimensions from the empty viewer context.
+        select_third()
+        request(host, dict(op="launch", command=["/usr/bin/python3", str(ROOT / "tests/gtk_fixture.py"), "manager-focus-test"]))
+        wait(lambda: any(w["app_id"] == "manager-focus-test" for w in request(host, dict(op="status"))["windows"]), "manager focus loss")
+        good(hc.call("get_app_state", dict(app=manager_id), image=out / "stopped-after-focus-change.png"))
+        assert not stats()["session_id"]
+        passed("Stopped desktop remains disconnected through focus changes; lifecycle display captured for review")
         os.kill(read_session(paths[0])["helper_pid"], signal.SIGKILL)
         failed = wait(lambda: s if (s := call("get_session", session_id=sid1))["state"] == "failed" and s.get("viewable") else None, "helper failure")
         assert failed["viewable"]

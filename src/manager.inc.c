@@ -2,7 +2,7 @@
  * I/O is asynchronous and never runs on the capture/input path. */
 static const char *manager_cli;
 static GtkWidget *session_list, *manager_message, *stop_button, *resize_button;
-static GtkWidget *desktop_width, *desktop_height;
+static GtkWidget *desktop_width, *desktop_height, *reconnect;
 static GHashTable *session_rows;
 static bool refreshing;
 
@@ -22,6 +22,23 @@ static struct json_object *json_member(struct json_object *o, const char *key) {
 static bool session_viewable(struct json_object *session) {
     return session && (!strcmp(json_string(session, "state"), "running") ||
                        json_object_get_boolean(json_member(session, "viewable")));
+}
+static void manager_update_selection(void) {
+    GtkWidget *row = selected_id ? g_hash_table_lookup(session_rows, selected_id) : NULL;
+    struct json_object *session = row ? g_object_get_data(G_OBJECT(row), "session") : NULL;
+    const char *state = json_string(session, "state");
+    bool running = !strcmp(state, "running");
+    gtk_widget_set_sensitive(stop_button, running || !strcmp(state, "failed"));
+    gtk_widget_set_sensitive(resize_button, running);
+    gtk_widget_set_sensitive(desktop_width, running);
+    gtk_widget_set_sensitive(desktop_height, running);
+    gtk_widget_set_sensitive(reconnect, session_viewable(session));
+    if (!session)
+        gtk_label_set_text(GTK_LABEL(label), "Select a session to observe");
+    else if (!strcmp(state, "stopped"))
+        gtk_label_set_text(GTK_LABEL(label), "Session stopped. Create a new session to continue.");
+    else if (!session_viewable(session))
+        gtk_label_set_text(GTK_LABEL(label), "Session unavailable. Inspect its status before continuing.");
 }
 static void manager_connect_selected(void) {
     viewer_disconnect();
@@ -55,8 +72,7 @@ static void manager_selected(GtkListBox *list, GtkListBoxRow *row, gpointer data
     g_free(selected_id);
     selected_id = g_strdup(id);
     manager_connect_selected();
-    gtk_widget_set_sensitive(stop_button, id != NULL);
-    gtk_widget_set_sensitive(resize_button, id != NULL);
+    manager_update_selection();
 }
 static void reconnect_viewer(GtkButton *button, gpointer data) {
     manager_connect_selected();
@@ -102,10 +118,21 @@ static void manager_reply(GObject *source, GAsyncResult *res, gpointer data) {
                 text = g_object_get_data(G_OBJECT(row), "text");
             g_object_set_data_full(G_OBJECT(row), "session", json_object_get(session), json_destroy);
             GString *details = g_string_new(NULL);
-            g_string_append_printf(details, "%s\n%s · %s\n%s · %s\n", json_string(session, "name"),
-                                   json_string(session, "status"), json_string(session, "health"),
-                                   !strcmp(json_string(session, "mode"), "agent") ? "Agent control" : "Manual / paused",
-                                   json_string(session, "owner"));
+            const char *status = json_string(session, "status");
+            const char *health = json_string(session, "health");
+            const char *state = json_string(session, "state");
+            const char *mode = json_string(session, "mode");
+            g_string_append_printf(details, "%s\n%s", json_string(session, "name"), status);
+            if (*health && strcmp(status, health))
+                g_string_append_printf(details, " · %s", health);
+            const char *ownership = !strcmp(state, "stopped") ? "No active desktop"
+                                    : !strcmp(mode, "agent") ? "Agent control"
+                                    : !strcmp(mode, "manual") ? "Manual / paused"
+                                                             : "Control unavailable";
+            if (!strcmp(state, "stopped"))
+                g_string_append_printf(details, "\n%s\nOwner: %s\n", ownership, json_string(session, "owner"));
+            else
+                g_string_append_printf(details, "\n%s · %s\n", ownership, json_string(session, "owner"));
             if (*json_string(session, "task"))
                 g_string_append_printf(details, "%s\n", json_string(session, "task"));
             struct json_object *windows = json_member(session, "windows");
@@ -128,10 +155,11 @@ static void manager_reply(GObject *source, GAsyncResult *res, gpointer data) {
                 g_string_append_printf(details, "\nNeeds attention: %s", message);
             gtk_label_set_text(GTK_LABEL(text), details->str);
             g_string_free(details, TRUE);
-            if (!g_strcmp0(selected_id, id) && !session_viewable(session) && v->remote) {
+            if (!g_strcmp0(selected_id, id) && !session_viewable(session) && v->session_id) {
                 viewer_disconnect();
-                gtk_label_set_text(GTK_LABEL(label), "Session stopped or failed; its desktop will not be replaced.");
             }
+            if (!g_strcmp0(selected_id, id))
+                manager_update_selection();
         }
         GHashTableIter it;
         gpointer key, value;
@@ -225,7 +253,7 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
     gtk_box_append(GTK_BOX(box), pane);
     GtkWidget *options = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_append(GTK_BOX(box), options);
-    GtkWidget *reconnect = gtk_button_new_with_label("Reconnect viewer");
+    reconnect = gtk_button_new_with_label("Reconnect viewer");
     GtkWidget *clear = gtk_button_new_with_label("Clear attention");
     stop_button = gtk_button_new_with_label("Stop session");
     gtk_widget_set_tooltip_text(stop_button, "Terminates this desktop and all its launched applications");
@@ -247,8 +275,7 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
     gtk_box_append(GTK_BOX(box), manager_message);
     gtk_widget_set_sensitive(take, FALSE);
     gtk_widget_set_sensitive(resume, FALSE);
-    gtk_widget_set_sensitive(stop_button, FALSE);
-    gtk_widget_set_sensitive(resize_button, FALSE);
+    manager_update_selection();
     gtk_label_set_text(GTK_LABEL(label), "Select a session to observe");
     g_signal_connect(session_list, "row-selected", G_CALLBACK(manager_selected), NULL);
     g_signal_connect(reconnect, "clicked", G_CALLBACK(reconnect_viewer), NULL);

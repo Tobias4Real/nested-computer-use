@@ -1,5 +1,17 @@
 # Validation record — 2026-10-23
 
+## Stopped-session presentation
+
+The client build, all 16 unit tests, and background-session integration passed.
+A stopped desktop was selected, the manager lost focus to a test application,
+and the manager was reactivated inside a disposable headless host. The reviewed
+screenshot preserves the stopped message, shows no active desktop, and disables
+reconnect, resolution and stop controls. It no longer reports agent ownership,
+0 × 0 dimensions or a transport for an empty viewer. Duplicate status/health
+text is omitted, and the retained owner label is identified separately.
+Evidence: `build/stopped-focus-validation.log` and
+`build/validation/background-sessions/stopped-after-focus-change.png`.
+
 ## Stalled-session cancellation and asynchronous viewer setup
 
 `./scripts/build-client.sh`, all 16 unit tests, and `./scripts/validate.sh` passed.

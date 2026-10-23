@@ -123,8 +123,18 @@ static void flush_remote(void) {
 }
 static void status_label(void) {
     char text[256];
-    if (v->remote && !v->ready) {
+    /* Focus changes can release input after disconnect. Preserve the manager's
+     * lifecycle/error message instead of describing an empty default viewer. */
+    if (!v->remote || v->stopped) {
+        gtk_widget_set_cursor_from_name(picture, "default");
+        return;
+    }
+    if (!v->ready) {
         gtk_label_set_text(GTK_LABEL(label), "Connecting…");
+        return;
+    }
+    if (!v->shown_width || !v->shown_height) {
+        gtk_label_set_text(GTK_LABEL(label), "Connected · waiting for the desktop image…");
         return;
     }
     snprintf(text, sizeof(text), "%s · %u × %u · %s",
