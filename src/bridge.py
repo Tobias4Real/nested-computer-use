@@ -324,13 +324,8 @@ class Bridge:
             characters_sent=len(text), batches=batches, acknowledgement="client_read"
         )
 
-    def call(self, name, args, expected_epoch=None):
-        if name not in BY_NAME:
-            raise ValueError("Unknown tool")
-        validate(BY_NAME[name]["inputSchema"], args)
-        # Include time queued behind another action in the text deadline.
-        text_deadline = time.monotonic() + TEXT_ACTION_TIMEOUT_SEC
-        # Record ownership at enqueue, before waiting for another action.
+    @staticmethod
+    def validate_pointer_options(name, args):
         if name == "click":
             method = args.get("click_method", "auto")
             if method not in ("auto", "accessibility"):
@@ -349,6 +344,49 @@ class Bridge:
                 )
             if name == "scroll" and args.get("pages", 1) != 1:
                 raise ValueError("AT-SPI scrollTo exposes edges, not fractional pages")
+
+    def require_current_screenshot(self, window, epoch, state):
+        outputs = state["outputs"]
+        observed = self.observations.get(window["id"])
+        if len(outputs) == 1 and observed:
+            output = outputs[0]
+            current = (output["width"], output["height"], output["scale"], epoch)
+            if observed == current:
+                return observed
+        raise ValueError(
+            "Missing/stale screenshot (resize or takeover); call get_app_state"
+        )
+
+    def validate_pointer_action(self, name, args, window, epoch):
+        # One snapshot for geometry and lock state. The helper independently
+        # refreshes compositor state and enforces the epoch before input.
+        state = self.status()
+        width, height, _, _ = self.require_current_screenshot(window, epoch, state)
+        if name == "mouse_move":
+            return
+        pointer = state.get("pointer")
+        if pointer and pointer["locked"]:
+            raise ValueError(
+                "Pointer locked; use mouse_move(dx, dy) for relative movement"
+            )
+        if name == "drag":
+            points = (("from_x", "from_y"), ("to_x", "to_y"))
+        else:
+            points = (("x", "y"),)
+        for x, y in points:
+            if x not in args or y not in args:
+                raise ValueError("Coordinates or element_index required")
+            if not 0 <= args[x] < width or not 0 <= args[y] < height:
+                raise ValueError("Coordinates outside screenshot")
+
+    def call(self, name, args, expected_epoch=None):
+        if name not in BY_NAME:
+            raise ValueError("Unknown tool")
+        validate(BY_NAME[name]["inputSchema"], args)
+        # Include time queued behind another action in the text deadline.
+        text_deadline = time.monotonic() + TEXT_ACTION_TIMEOUT_SEC
+        self.validate_pointer_options(name, args)
+        # Record ownership at enqueue, before waiting for another action.
         receipt = self.status()
         epoch = receipt["epoch"] if expected_epoch is None else expected_epoch
         with self.action_lock:
@@ -397,45 +435,8 @@ class Bridge:
                         )
                     self.check(self.status(), epoch)
                 else:
-                    coordinate = name in ("click", "drag", "scroll", "mouse_move")
-                    if coordinate:
-                        coordinate_state = self.status()
-                        output = coordinate_state["outputs"]
-                        observed = self.observations.get(w["id"])
-                        if (
-                            len(output) != 1
-                            or not observed
-                            or observed
-                            != (
-                                output[0]["width"],
-                                output[0]["height"],
-                                output[0]["scale"],
-                                epoch,
-                            )
-                        ):
-                            raise ValueError(
-                                "Missing/stale screenshot (resize or takeover); call get_app_state"
-                            )
-                        pointer = coordinate_state.get("pointer")
-                        if name != "mouse_move" and pointer and pointer["locked"]:
-                            raise ValueError(
-                                "Pointer locked; use mouse_move(dx, dy) for relative movement"
-                            )
-                        points = [] if name == "mouse_move" else (
-                            [("from_x", "from_y"), ("to_x", "to_y")]
-                            if name == "drag"
-                            else [("x", "y")]
-                        )
-                        for x, y in points:
-                            if x not in args or y not in args:
-                                raise ValueError(
-                                    "Coordinates or element_index required"
-                                )
-                            if (
-                                not 0 <= args[x] < observed[0]
-                                or not 0 <= args[y] < observed[1]
-                            ):
-                                raise ValueError("Coordinates outside screenshot")
+                    if name in ("click", "drag", "scroll", "mouse_move"):
+                        self.validate_pointer_action(name, args, w, epoch)
                     mask = sum(
                         {"shift": 1, "ctrl": 4, "alt": 8, "super": 64}[m]
                         for m in args.get("modifiers", [])

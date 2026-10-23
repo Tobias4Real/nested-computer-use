@@ -1,4 +1,26 @@
-"""Test-only enqueue notifications, helper probes, and hold-poll measurements."""
+"""Test-only enqueue notifications, helper probes, and hold-poll measurements.
+
+This supervisor is launched only by input_events.py; ncu uses the normal Bridge.
+The instrumentation intentionally depends on these bridge internals:
+
+* Bridge.call calls status() to capture the receipt epoch immediately before
+  entering action_lock. It retains that epoch across the lock wait, unless the
+  MCP adapter supplied expected_epoch. No later status read may intervene
+  between that capture and lock entry: receipt_epoch is the last status result
+  on this request's thread, not a new compositor query at notification time.
+* action_lock is a context-managed threading.Lock. A failed nonblocking acquire
+  proves the request has reached the queue behind the active action. The lock
+  wrapper publishes its signal before the blocking acquire. input_events.py
+  reserves press_key("b") as the queued sentinel, waits for the atomic signal,
+  checks receipt and MCP epochs, then revokes ownership and checks the original
+  epoch-cancellation error. Changing this ordering requires updating both tests.
+* wait(seconds, epoch) polls status() on the action thread; its override measures
+  those calls without changing the production 10 ms interval. chord() completes
+  before helper probes call emit() directly to bypass bridge validation.
+
+Keep these adapters here when bridge internals change; do not add test hooks to
+production dispatch, locking, or ownership handling.
+"""
 import json
 from pathlib import Path
 import sys
