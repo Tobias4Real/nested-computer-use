@@ -587,7 +587,9 @@ static json_object *command(json_object *q) {
             zwlr_foreign_toplevel_handle_v1_activate(w->proxy, seat);
         }
     } else if (!strcmp(op, "move")) {
-        if (!pointer_valid || pointer_locked)
+        if (!pointer_valid)
+            return error("pointer state unavailable; refresh with get_app_state before absolute positioning");
+        if (pointer_locked)
             return error("absolute positioning unavailable while pointer locked; use mouse_move(dx, dy)");
         double x = json_object_get_double(get(q, "x")), y = json_object_get_double(get(q, "y"));
         if (x < 0 || y < 0 || x >= out->width || y >= out->height)

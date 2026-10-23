@@ -19,7 +19,22 @@ modifier ordering, duration bounds, and fast batched text entry. Takeover,
 resize, MCP cancellation and disconnect interrupt a 10,000 ms modified key hold
 with an active pointer lock. Tests verify application unlock, key/modifier
 release, current-epoch pointer metadata, stale observation refusal, and that
-queued stale keypresses never reach the application.
+queued stale keypresses never reach the application. The test supervisor now
+signals when the second request reaches the held action lock, after capturing
+its receipt epoch. Revocation waits for that signal and verifies both epochs
+and the queued action's epoch-cancellation error; no enqueue delay is assumed.
+Pointer, duration, fast-text, and interruption checks have separate named
+checks and contextual failures.
+
+Test-only hold polling measurements with one fixture window recorded median
+status RPC times of 0.102 ms at scale 1 and 0.103 ms at scale 2, with a maximum
+of 0.341 ms across both runs. The 10 ms polling interval remains unchanged.
+Samples and enqueue receipts are preserved in
+`build/validation/input-scale-*-hold-status.jsonl` and
+`input-scale-*-queue-receipts.json`. Coordinate validation reuses one status
+snapshot for output geometry and lock state; the helper still checks fresh
+state independently. Unavailable pointer state now directs callers to refresh
+an observation, while locking directs callers to relative movement.
 
 Full validation also covers preview DMA-BUF/shared-memory rendering, Blender
 navigation and pointer locks, text delivery and receiver timeouts, accessibility,

@@ -399,7 +399,8 @@ class Bridge:
                 else:
                     coordinate = name in ("click", "drag", "scroll", "mouse_move")
                     if coordinate:
-                        output = self.status()["outputs"]
+                        coordinate_state = self.status()
+                        output = coordinate_state["outputs"]
                         observed = self.observations.get(w["id"])
                         if (
                             len(output) != 1
@@ -415,7 +416,7 @@ class Bridge:
                             raise ValueError(
                                 "Missing/stale screenshot (resize or takeover); call get_app_state"
                             )
-                        pointer = self.status().get("pointer")
+                        pointer = coordinate_state.get("pointer")
                         if name != "mouse_move" and pointer and pointer["locked"]:
                             raise ValueError(
                                 "Pointer locked; use mouse_move(dx, dy) for relative movement"
