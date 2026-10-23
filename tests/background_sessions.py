@@ -117,6 +117,41 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         assert response["id"] == 102, response
         assert receive(a)["id"] == 101
         passed("One MCP connection runs separate sessions concurrently with explicit routing")
+        # A blocked status receipt and even a blocked cancellation RPC in one
+        # session must not prevent stdin from cancelling input in another.
+        for disconnect in (False, True):
+            for path in paths:
+                request(path, dict(op="mode", mode="agent"))
+            stalled_client = Client()
+            clients.append(stalled_client)
+            for sid in sessions:
+                good(stalled_client.call("get_app_state", dict(session_id=sid, app="ncu-fixture")))
+            for ident, sid, path in zip((301, 302), sessions, paths):
+                write(stalled_client, ident, "press_key", dict(session_id=sid, app="ncu-fixture", key="shift+a", duration_ms=10000))
+                wait(lambda path=path: request(path, dict(op="status"))["held_input"]["keys"], "held input before supervisor pause")
+            supervisor = read_session(paths[0])["supervisor_pid"]
+            os.kill(supervisor, signal.SIGSTOP)
+            try:
+                write(stalled_client, 303, "list_apps", dict(session_id=sid1))
+                stalled_client.process.stdin.write(json.dumps(dict(jsonrpc="2.0", id=304, method="ping")) + "\n")
+                stalled_client.process.stdin.flush()
+                assert receive(stalled_client, 1)["id"] == 304
+                if disconnect:
+                    stalled_client.process.stdin.close()
+                else:
+                    for ident in (301, 302):
+                        stalled_client.process.stdin.write(json.dumps(dict(jsonrpc="2.0", method="notifications/cancelled", params=dict(requestId=ident))) + "\n")
+                    stalled_client.process.stdin.flush()
+                wait(lambda: (st := request(paths[1], dict(op="status")))["mode"] == "manual" and not st["held_input"]["keys"],
+                     "other-session cancellation while supervisor remains paused", timeout=1.5)
+            finally:
+                os.kill(supervisor, signal.SIGCONT)
+            if not disconnect:
+                stalled_client.process.stdin.close()
+            stalled_client.process.wait(timeout=5)
+        for path in paths:
+            request(path, dict(op="mode", mode="agent"))
+        passed("Paused session receipts and cancellation RPCs do not block another session's cancellation or EOF cleanup")
         b = Client()
         good(b.call("get_app_state", dict(session_id=sid1, app="ncu-fixture")))
         write(b, 201, "press_key", dict(session_id=sid1, app="ncu-fixture", key="shift+a", duration_ms=8000))
@@ -193,6 +228,41 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         wait(lambda: request(paths[1], dict(op="status"))["outputs"][0]["width"] == 960, "explicit desktop size")
         assert request(paths[1], dict(op="status"))["epoch"] != original_epoch
         passed("Manager resizing scales the viewer; an explicit desktop-size change invalidates observations")
+        # Use an additional desktop so testing Stop does not disturb the later
+        # failure/descendant checks. All UI input still targets the test host.
+        config.write_text(json.dumps(dict(session_limit=3)))
+        sid3 = call("create_session", name="Stalled desktop", request_id="stalled-viewer")["session_id"]
+        sessions.append(sid3)
+        third_path = Path(call("get_session", session_id=sid3)["manifest"])
+        paths.append(third_path)
+        time.sleep(1.2)  # Allow the manager's next asynchronous registry refresh.
+        def select_third():
+            hostcall("click", x=70, y=220)
+            hostcall("press_key", key="Down")
+        compositor = read_session(third_path)["compositor_pid"]
+        os.kill(compositor, signal.SIGSTOP)
+        try:
+            select_third()
+            wait(lambda: stats()["session_id"] == sid3, "connecting to paused desktop", timeout=1)
+            hostcall("click", x=70, y=95)
+            wait(lambda: stats()["session_id"] == sid1 and stats()["frames"] >= 1, "switch away during connection setup", timeout=1.5)
+        finally:
+            os.kill(compositor, signal.SIGCONT)
+        request(third_path, dict(op="status"))
+        os.kill(compositor, signal.SIGSTOP)
+        try:
+            select_third()
+            wait(lambda: stats()["session_id"] == sid3, "pending viewer setup", timeout=1)
+            wait(lambda: not stats()["session_id"], "bounded viewer setup timeout", timeout=4)
+            # The stop handler and session sidebar must work while the selected
+            # compositor is still paused, including after connection timeout.
+            hostcall("click", x=780, y=865)
+            hostcall("click", x=70, y=95)
+            wait(lambda: stats()["session_id"] == sid1 and stats()["frames"] >= 1, "switch after stop request", timeout=1.5)
+        finally:
+            os.kill(compositor, signal.SIGCONT)
+        wait(lambda: call("get_session", session_id=sid3)["state"] == "stopped", "stop from manager during stalled setup")
+        passed("Paused compositor setup times out; switching sessions and requesting Stop remain responsive")
         os.kill(read_session(paths[0])["helper_pid"], signal.SIGKILL)
         failed = wait(lambda: s if (s := call("get_session", session_id=sid1))["state"] == "failed" and s.get("viewable") else None, "helper failure")
         assert failed["viewable"]

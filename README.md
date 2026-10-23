@@ -50,6 +50,8 @@ own each desktop. MCP clients can disconnect and reconnect without stopping
 applications. There is no current session: every observation and input call takes
 an explicit `session_id`, and actions serialize per session across clients.
 Separate sessions can progress concurrently, including on one MCP connection.
+Receipt checks and cancellation RPCs run outside the stdin reader, so a stalled
+session cannot block another session's cancellation or EOF input cleanup.
 
 Use these MCP tools:
 
@@ -92,6 +94,8 @@ Resizing the window scales the image. **Set desktop size** changes the actual
 resolution and invalidates observations. **Stop session** terminates applications.
 **Clear attention** acknowledges a help request without changing ownership.
 
+Viewer connection setup is asynchronous and times out after three seconds;
+session switching and Stop remain available while a desktop is unresponsive.
 Each session supports one preview connection. If a standalone preview already
 owns it, the manager displays an unavailable-viewer message; close that preview
 and click **Reconnect viewer**. It never steals the preview connection or replaces

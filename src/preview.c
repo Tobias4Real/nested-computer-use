@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
@@ -49,7 +51,12 @@ struct viewer {
     gint refs;
     struct wl_display *remote;
     struct wl_registry *registry;
-    guint source;
+    guint source, setup_timeout, failure_source;
+    struct wl_callback *setup_sync;
+    unsigned setup_phase;
+    int connect_fd;
+    bool ready;
+    char *failure_message;
     int drm_fd;
     struct zwp_relative_pointer_v1 *host_relative;
     struct zwp_locked_pointer_v1 *host_lock;
@@ -101,6 +108,7 @@ static GtkWidget *window, *picture, *label, *take, *resume;
 static GMainLoop *loop;
 static const char *stats_path;
 static bool force_shm, manager_mode;
+static int viewer_exit_status;
 static char *selected_id;
 static void viewer_disconnect(void);
 static bool viewer_connect(const char *endpoint, const char *id, const char *node);
@@ -115,6 +123,10 @@ static void flush_remote(void) {
 }
 static void status_label(void) {
     char text[256];
+    if (v->remote && !v->ready) {
+        gtk_label_set_text(GTK_LABEL(label), "Connecting…");
+        return;
+    }
     snprintf(text, sizeof(text), "%s · %u × %u · %s",
              v->armed  ? "You have control · F12 to return"
              : v->mode ? "Agent has control"
@@ -170,6 +182,7 @@ static void viewer_unref(struct viewer *viewer) {
     if (viewer->keymap)
         xkb_keymap_unref(viewer->keymap);
     free(viewer->keymap_text);
+    g_free(viewer->failure_message);
     g_free(viewer->session_id);
     g_free(viewer);
 }
@@ -180,6 +193,7 @@ static struct viewer *viewer_new(void) {
     viewer->output_scale = 1;
     viewer->first_frame = true;
     viewer->drm_fd = -1;
+    viewer->connect_fd = -1;
     viewer->modifiers = g_array_new(FALSE, FALSE, sizeof(struct modifier));
     for (int i = 0; i < SLOTS; i++)
         viewer->slots[i].owner = viewer;
@@ -187,8 +201,10 @@ static struct viewer *viewer_new(void) {
 }
 static void texture_released(gpointer data) {
     struct slot *s = data;
+    struct viewer *owner = s->owner;
+    /* Publishing availability allows GTK's thread to clear/reuse this slot. */
     g_atomic_int_set(&s->busy, 0);
-    viewer_unref(s->owner);
+    viewer_unref(owner);
 }
 static void copy_frame(void);
 static bool allocate_shm(struct slot *s);
@@ -451,7 +467,7 @@ static const struct zwlr_screencopy_frame_v1_listener frame_listener = {
     frame_buffer, frame_flags_cb, frame_ready,      frame_failed,
     frame_damage, frame_dmabuf,   frame_buffer_done};
 static gboolean tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
-    if (v->remote && !v->stopped && !v->frame && !v->params_pending && v->output) {
+    if (v->ready && v->remote && !v->stopped && !v->frame && !v->params_pending && v->output) {
         for (int i = 0; i < SLOTS; i++)
             if (!g_atomic_int_get(&v->slots[i].busy)) {
                 v->writing = &v->slots[i];
@@ -578,7 +594,7 @@ static const struct ncu_control_v1_listener control_listener = {
     .pointer_lock = control_pointer_lock,
 };
 static void take_control(GtkButton *button, gpointer data) {
-    if (!v->remote || v->stopped)
+    if (!v->ready || !v->remote || v->stopped)
         return;
     gtk_widget_grab_focus(picture);
     v->takeover_pending = true;
@@ -586,7 +602,7 @@ static void take_control(GtkButton *button, gpointer data) {
     flush_remote();
 }
 static void return_control(GtkButton *button, gpointer data) {
-    if (!v->remote || v->stopped)
+    if (!v->ready || !v->remote || v->stopped)
         return;
     v->takeover_pending = false;
     ncu_control_v1_set_mode(v->control, 1);
@@ -1002,6 +1018,14 @@ static void viewer_disconnect(void) {
     gtk_picture_set_paintable(GTK_PICTURE(picture), NULL);
     if (v->source)
         g_source_remove(v->source);
+    if (v->setup_timeout)
+        g_source_remove(v->setup_timeout);
+    if (v->failure_source)
+        g_source_remove(v->failure_source);
+    if (v->setup_sync)
+        wl_callback_destroy(v->setup_sync);
+    if (v->connect_fd >= 0)
+        close(v->connect_fd);
     if (v->frame)
         zwlr_screencopy_frame_v1_destroy(v->frame);
     if (v->params)
@@ -1024,43 +1048,118 @@ static void viewer_disconnect(void) {
     gtk_widget_set_sensitive(resume, FALSE);
 }
 static gboolean disconnect_failed(gpointer data) {
+    v->failure_source = 0;
+    char *message = g_strdup(v->failure_message);
     viewer_disconnect();
-    gtk_label_set_text(GTK_LABEL(label), "Viewer disconnected. Select Reconnect viewer to retry.");
+    gtk_label_set_text(GTK_LABEL(label), message);
+    g_free(message);
     return G_SOURCE_REMOVE;
 }
 static void viewer_failed(const char *message) {
     if (v->stopped)
         return;
     v->stopped = true;
+    v->failure_message = g_strdup(message);
     if (manager_mode) {
         gtk_label_set_text(GTK_LABEL(label), message);
-        g_idle_add(disconnect_failed, NULL);
-    } else
+        v->failure_source = g_idle_add(disconnect_failed, v);
+    } else {
+        if (!v->ready)
+            viewer_exit_status = 1;
+        g_printerr("%s\n", message);
         g_main_loop_quit(loop);
+    }
+}
+static void setup_done(void *data, struct wl_callback *callback, uint32_t serial);
+static const struct wl_callback_listener setup_listener = {setup_done};
+static void setup_barrier(void) {
+    v->setup_sync = wl_display_sync(v->remote);
+    wl_callback_add_listener(v->setup_sync, &setup_listener, v);
+    flush_remote();
+}
+static void setup_done(void *data, struct wl_callback *callback, uint32_t serial) {
+    wl_callback_destroy(callback);
+    v->setup_sync = NULL;
+    if (v->stopped)
+        return;
+    if (++v->setup_phase == 1) {
+        /* Registry globals have arrived. Bind replies (output, control and
+         * buffer formats) must arrive before enabling capture or manual input. */
+        setup_barrier();
+        return;
+    }
+    if (!v->shm || !v->seat || !v->output || !v->capture || !v->pointer_manager ||
+        !v->keyboard_manager || !v->control) {
+        viewer_failed("Missing session preview protocols. Rebuild and start a fresh session.");
+        return;
+    }
+    v->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(v->pointer_manager, v->seat);
+    v->keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(v->keyboard_manager, v->seat);
+    v->ready = true;
+    g_source_remove(v->setup_timeout);
+    v->setup_timeout = 0;
+    gtk_widget_set_sensitive(take, TRUE);
+    gtk_widget_set_sensitive(resume, TRUE);
+    status_label();
+    flush_remote();
+}
+static gboolean setup_expired(gpointer data) {
+    v->setup_timeout = 0;
+    viewer_failed("Viewer connection timed out. Select Reconnect viewer to retry.");
+    return G_SOURCE_REMOVE;
+}
+static bool setup_display(void) {
+    int fd = v->connect_fd;
+    v->connect_fd = -1; /* wl_display_connect_to_fd consumes the descriptor. */
+    v->remote = wl_display_connect_to_fd(fd);
+    if (!v->remote) {
+        viewer_failed("Cannot connect to session preview socket.");
+        return false;
+    }
+    v->source = g_unix_fd_add(wl_display_get_fd(v->remote), G_IO_IN | G_IO_ERR | G_IO_HUP,
+                             dispatch_wayland, v->remote);
+    v->registry = wl_display_get_registry(v->remote);
+    wl_registry_add_listener(v->registry, &registry_listener, NULL);
+    setup_barrier();
+    return !v->stopped;
+}
+static gboolean connect_ready(gint fd, GIOCondition condition, gpointer data) {
+    int error = 0;
+    socklen_t length = sizeof(error);
+    v->source = 0;
+    if ((condition & (G_IO_ERR | G_IO_HUP)) ||
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error) {
+        viewer_failed("Cannot connect to session preview socket.");
+    } else
+        setup_display();
+    return G_SOURCE_REMOVE;
 }
 static bool viewer_connect(const char *endpoint, const char *id, const char *node) {
     viewer_disconnect();
     v->session_id = g_strdup(id);
+    gtk_label_set_text(GTK_LABEL(label), "Connecting…");
     v->drm_fd = open(node, O_RDWR | O_CLOEXEC);
     if (v->drm_fd >= 0)
         v->gbm = gbm_create_device(v->drm_fd);
-    v->remote = wl_display_connect(endpoint);
-    if (v->remote) {
-        v->registry = wl_display_get_registry(v->remote);
-        wl_registry_add_listener(v->registry, &registry_listener, NULL);
-        if (wl_display_roundtrip(v->remote) >= 0 && wl_display_roundtrip(v->remote) >= 0 &&
-            v->shm && v->seat && v->output && v->capture && v->pointer_manager && v->keyboard_manager && v->control) {
-            v->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(v->pointer_manager, v->seat);
-            v->keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(v->keyboard_manager, v->seat);
-            v->source = g_unix_fd_add(wl_display_get_fd(v->remote), G_IO_IN | G_IO_ERR | G_IO_HUP,
-                                     dispatch_wayland, v->remote);
-            gtk_widget_set_sensitive(take, TRUE);
-            gtk_widget_set_sensitive(resume, TRUE);
-            return true;
-        }
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    if (strlen(endpoint) >= sizeof(address.sun_path)) {
+        viewer_failed("Invalid session preview socket path.");
+        return false;
     }
-    viewer_disconnect();
-    gtk_label_set_text(GTK_LABEL(label), "Viewer unavailable. Close any standalone preview, then select Reconnect viewer.");
+    strcpy(address.sun_path, endpoint);
+    v->connect_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (v->connect_fd < 0) {
+        viewer_failed("Cannot create session preview socket.");
+        return false;
+    }
+    v->setup_timeout = g_timeout_add(3000, setup_expired, v);
+    if (connect(v->connect_fd, (struct sockaddr *)&address, sizeof(address)) == 0)
+        return setup_display();
+    if (errno == EINPROGRESS) {
+        v->source = g_unix_fd_add(v->connect_fd, G_IO_OUT | G_IO_ERR | G_IO_HUP, connect_ready, v);
+        return true;
+    }
+    viewer_failed("Viewer unavailable. Close any standalone preview, then select Reconnect viewer.");
     return false;
 }
 #include "manager.inc.c"
@@ -1159,5 +1258,5 @@ int main(int argc, char **argv) {
      * until GTK exits; never destroy an allocation still used by its renderer. */
     viewer_disconnect();
     viewer_unref(v);
-    return 0;
+    return viewer_exit_status;
 }

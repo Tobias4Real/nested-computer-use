@@ -1,5 +1,27 @@
 # Validation record — 2026-10-23
 
+## Stalled-session cancellation and asynchronous viewer setup
+
+`./scripts/build-client.sh`, all 16 unit tests, and `./scripts/validate.sh` passed.
+Receipt checks and revocation RPCs now run outside the MCP stdin reader. The
+integration regression pauses one supervisor with active input and a pending
+status receipt, then verifies another session releases held Shift+A on both
+cancellation and EOF before the paused supervisor resumes. Existing queued-epoch
+and per-session ordering checks still pass.
+
+The manager regression pauses a compositor before selecting it. Switching away
+remains responsive, setup fails within its three-second deadline, and Stop can
+be requested while the compositor is still paused. Connection setup uses a
+nonblocking Unix socket and asynchronous Wayland sync callbacks. Setup, timeout
+and deferred failure sources are cancelled when switching viewer contexts.
+
+The texture callback saves its owner before publishing the slot as reusable.
+`tests/texture_release.py` compiles the actual viewer callback with `-O0`, forces
+slot clearing between publication and callback completion, and then exercises
+one million ordinary slot reuses. The original callback reproduced SIGSEGV under
+the forced interleaving; the corrected callback passes. This harness needs no
+host window or input. The full-suite log is `build/stall-full-validation.log`.
+
 ## Background sessions and session manager
 
 `./scripts/build-client.sh`, the unit checks, and `./scripts/validate.sh` passed

@@ -73,9 +73,25 @@ def stdio(path=None):
         except Exception as e:
             send(dict(jsonrpc="2.0", id=ident, error=dict(code=-32603, message=str(e))))
 
-    # One lane per session preserves arrival order. Separate sessions have
-    # separate lanes and existing supervisor locks serialize across MCP clients.
+    def prepare(q, lane):
+        # Capture the receipt epoch independently of the action queue: later
+        # calls must retain the old epoch while an earlier action is running.
+        try:
+            with lock:
+                if closed or q["id"] in cancelled:
+                    raise RuntimeError("MCP request cancelled/disconnected before receipt")
+            if q.get("_session") is not None:
+                q["_epoch"] = route(q["_session"], dict(op="status"))["epoch"]
+        except Exception as e:
+            q["_enqueue_error"] = str(e)
+        lane.submit(dispatch, q)
+
+    # Receipt and action queues are separate, ordered lanes per session. A
+    # blocked receipt never prevents stdin from consuming cancellation or EOF.
+    # Existing supervisor locks also serialize actions across MCP clients.
     lanes = {}
+    receipts = {}
+    controls = {}
     general = ThreadPoolExecutor(max_workers=8)
     try:
         for line in sys.stdin:
@@ -94,7 +110,7 @@ def stdio(path=None):
                     cancelled.add(ident)
                     sid = active.get(ident)
                 if sid is not None:
-                    revoke(sid)
+                    controls[sid].submit(revoke, sid)
                 continue
             if q.get("id") is None:
                 continue
@@ -109,12 +125,14 @@ def stdio(path=None):
                     # Retain the enqueue epoch even while an earlier call is in
                     # flight; a later takeover must invalidate queued actions.
                     if name in BY_NAME:
-                        q["_epoch"] = route(sid, dict(op="status"))["epoch"]
                         q["_session"] = sid
                     if sid:
                         if sid not in lanes:
                             lanes[sid] = ThreadPoolExecutor(max_workers=1)
-                        lane = lanes[sid]
+                            receipts[sid] = ThreadPoolExecutor(max_workers=1)
+                            controls[sid] = ThreadPoolExecutor(max_workers=1)
+                        receipts[sid].submit(prepare, q, lanes[sid])
+                        continue
                 except Exception as e:
                     q["_enqueue_error"] = str(e)
             lane.submit(dispatch, q)
@@ -123,6 +141,10 @@ def stdio(path=None):
             closed = True
             affected = set(active.values()) - {None}
         for sid in affected:
-            revoke(sid)
-        for lane in [general, *lanes.values()]:
+            controls[sid].submit(revoke, sid)
+        # Finish receipt submissions before closing action executors. Revocation
+        # already runs independently for every affected session during this wait.
+        for receipt in receipts.values():
+            receipt.shutdown(wait=True)
+        for lane in [general, *lanes.values(), *controls.values()]:
             lane.shutdown(wait=True)
