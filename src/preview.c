@@ -1209,7 +1209,8 @@ int main(int argc, char **argv) {
     gtk_widget_set_margin_end(bar, 8);
     gtk_widget_set_margin_top(bar, 4);
     gtk_widget_set_margin_bottom(bar, 4);
-    gtk_box_append(GTK_BOX(box), bar);
+    if (!manager_mode)
+        gtk_box_append(GTK_BOX(box), bar);
     label = gtk_label_new("Connecting…");
     gtk_widget_set_hexpand(label, TRUE);
     gtk_box_append(GTK_BOX(bar), label);

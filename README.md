@@ -92,7 +92,8 @@ Switching sessions or losing focus releases held manual input and leaves the
 previous session manual/paused. Closing the manager leaves sessions running.
 Resizing the window scales the image. **Set desktop size** changes the actual
 resolution and invalidates observations. **Stop session** terminates applications.
-**Clear attention** acknowledges a help request without changing ownership.
+Clicking a session acknowledges its help request and clears its attention status,
+including when that session is already selected.
 
 Viewer connection setup is asynchronous and times out after three seconds;
 session switching and Stop remain available while a desktop is unresponsive.

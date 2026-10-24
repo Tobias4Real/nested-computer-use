@@ -6,6 +6,11 @@ static GtkWidget *desktop_width, *desktop_height, *reconnect;
 static GHashTable *session_rows;
 static bool refreshing;
 
+static void manager_set_message(const char *message) {
+    gtk_label_set_text(GTK_LABEL(manager_message), message);
+    gtk_widget_set_visible(manager_message, message && *message);
+}
+
 static size_t array_length(struct json_object *value) {
     return value && json_object_is_type(value, json_type_array) ? json_object_array_length(value) : 0;
 }
@@ -34,8 +39,9 @@ static void manager_update_selection(void) {
     gtk_widget_set_sensitive(desktop_width, running);
     gtk_widget_set_sensitive(desktop_height, running);
     gtk_widget_set_sensitive(reconnect, session_viewable(session));
+    gtk_widget_set_visible(label, session != NULL);
     if (!session)
-        gtk_label_set_text(GTK_LABEL(label), "Select a session to observe");
+        gtk_label_set_text(GTK_LABEL(label), "");
     else if (!strcmp(state, "stopped"))
         gtk_label_set_text(GTK_LABEL(label), "Session stopped. Create a new session to continue.");
     else if (!session_viewable(session))
@@ -90,7 +96,7 @@ static void manager_reply(GObject *source, GAsyncResult *res, gpointer data) {
     struct json_object *reply = ok && stdout_text ? json_tokener_parse(stdout_text) : NULL;
     struct json_object *sessions = json_member(json_member(reply, "structuredContent"), "sessions");
     if (!ok || !reply || json_member(reply, "error") || json_object_get_boolean(json_member(reply, "isError"))) {
-        gtk_label_set_text(GTK_LABEL(manager_message), error ? error->message :
+        manager_set_message(error ? error->message :
                            (stderr_text && *stderr_text ? stderr_text : stdout_text ? stdout_text : "Broker request failed"));
     } else if (listing && sessions) {
         GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
@@ -171,9 +177,9 @@ static void manager_reply(GObject *source, GAsyncResult *res, gpointer data) {
                 g_hash_table_iter_remove(&it);
             }
         g_hash_table_unref(seen);
-        gtk_label_set_text(GTK_LABEL(manager_message), count ? "Selecting a session only observes it." : "No sessions. Agent-created desktops will appear here.");
+        manager_set_message(count ? "" : "No sessions. Agent-created desktops will appear here.");
     } else if (!listing) {
-        gtk_label_set_text(GTK_LABEL(manager_message), "Done");
+        manager_set_message("Done");
     }
     if (listing)
         refreshing = false;
@@ -189,7 +195,7 @@ static void manager_rpc(struct json_object *q, bool listing) {
     GSubprocess *proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE,
                                       &error, manager_cli, "_manager-rpc", json_object_to_json_string_ext(q, JSON_C_TO_STRING_PLAIN), NULL);
     if (!proc) {
-        gtk_label_set_text(GTK_LABEL(manager_message), error->message);
+        manager_set_message(error->message);
         g_error_free(error);
         if (listing)
             refreshing = false;
@@ -218,12 +224,14 @@ static void manager_stop(GtkButton *button, gpointer data) {
     json_object_object_add(q, "arguments", args);
     manager_rpc(q, false);
 }
-static void manager_clear_attention(GtkButton *button, gpointer data) {
-    if (!selected_id)
+static void manager_clear_attention(GtkListBox *list, GtkListBoxRow *row, gpointer data) {
+    const char *id = g_object_get_data(G_OBJECT(row), "session-id");
+    struct json_object *session = g_object_get_data(G_OBJECT(row), "session");
+    if (!id || !json_member(session, "attention"))
         return;
     struct json_object *q = json_object_new_object();
     json_object_object_add(q, "op", json_object_new_string("attention_clear"));
-    json_object_object_add(q, "session_id", json_object_new_string(selected_id));
+    json_object_object_add(q, "session_id", json_object_new_string(id));
     manager_rpc(q, false);
 }
 static void manager_resize(GtkButton *button, gpointer data) {
@@ -242,25 +250,66 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
     manager_cli = cli;
     session_rows = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     GtkWidget *pane = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_add_css_class(pane, "ncu-session-pane");
+    gtk_widget_set_margin_start(pane, 8);
+    gtk_widget_set_margin_end(pane, 8);
+    gtk_widget_set_margin_top(pane, 8);
+    GtkWidget *sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(sidebar, "ncu-session-sidebar");
+    gtk_widget_set_overflow(sidebar, GTK_OVERFLOW_HIDDEN);
+    GtkCssProvider *css = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(css,
+        ".ncu-session-pane > separator { background: transparent;"
+        " min-width: 8px; margin: 0; padding: 0; border: none; box-shadow: none; }"
+        ".ncu-session-sidebar { background-color: @theme_base_color;"
+        " border: 1px solid alpha(currentColor, 0.15); border-radius: 10px; }"
+        ".ncu-session-list { background: transparent; padding: 8px; }"
+        ".ncu-session-list > row { border-radius: 8px; margin-bottom: 8px;"
+        " border: 1px solid alpha(currentColor, 0.12);"
+        " background-color: alpha(currentColor, 0.035); }"
+        ".ncu-session-list > row:hover { background-color: alpha(currentColor, 0.07); }"
+        ".ncu-session-list > row:selected { background-color: @theme_selected_bg_color;"
+        " color: @theme_selected_fg_color; }");
+    gtk_style_context_add_provider_for_display(gtk_widget_get_display(box),
+        GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
+    GtkWidget *heading = gtk_label_new("Sessions");
+    gtk_label_set_xalign(GTK_LABEL(heading), 0);
+    gtk_widget_add_css_class(heading, "heading");
+    gtk_widget_set_margin_start(heading, 12);
+    gtk_widget_set_margin_end(heading, 12);
+    gtk_widget_set_margin_top(heading, 12);
+    gtk_widget_set_margin_bottom(heading, 2);
+    gtk_box_append(GTK_BOX(sidebar), heading);
     session_list = gtk_list_box_new();
+    gtk_widget_add_css_class(session_list, "ncu-session-list");
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(session_list), GTK_SELECTION_SINGLE);
+    gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(session_list), TRUE);
     GtkWidget *scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), session_list);
     gtk_widget_set_size_request(scroll, 260, -1);
-    gtk_paned_set_start_child(GTK_PANED(pane), scroll);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_box_append(GTK_BOX(sidebar), scroll);
+    gtk_paned_set_start_child(GTK_PANED(pane), sidebar);
     gtk_paned_set_resize_start_child(GTK_PANED(pane), FALSE);
-    gtk_paned_set_end_child(GTK_PANED(pane), picture);
+    GtkWidget *desktop = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_box_append(GTK_BOX(desktop), bar);
+    gtk_box_append(GTK_BOX(desktop), picture);
+    gtk_paned_set_end_child(GTK_PANED(pane), desktop);
     gtk_widget_set_vexpand(pane, TRUE);
     gtk_box_append(GTK_BOX(box), pane);
     GtkWidget *options = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_valign(options, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_start(options, 8);
+    gtk_widget_set_margin_end(options, 8);
+    gtk_widget_set_margin_top(options, 8);
+    gtk_widget_set_margin_bottom(options, 8);
     gtk_box_append(GTK_BOX(box), options);
     reconnect = gtk_button_new_with_label("Reconnect viewer");
-    GtkWidget *clear = gtk_button_new_with_label("Clear attention");
     stop_button = gtk_button_new_with_label("Stop session");
     gtk_widget_set_tooltip_text(stop_button, "Terminates this desktop and all its launched applications");
     gtk_widget_add_css_class(stop_button, "destructive-action");
     gtk_box_append(GTK_BOX(options), reconnect);
-    gtk_box_append(GTK_BOX(options), clear);
     desktop_width = gtk_spin_button_new_with_range(320, 7680, 16);
     desktop_height = gtk_spin_button_new_with_range(240, 4320, 16);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(desktop_width), 1280);
@@ -271,17 +320,19 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
     gtk_widget_set_tooltip_text(resize_button, "Changes output resolution and invalidates agent observations");
     gtk_box_append(GTK_BOX(options), resize_button);
     gtk_box_append(GTK_BOX(options), stop_button);
+    for (GtkWidget *child = gtk_widget_get_first_child(options); child;
+         child = gtk_widget_get_next_sibling(child))
+        gtk_widget_set_valign(child, GTK_ALIGN_CENTER);
     manager_message = gtk_label_new("Loading sessions…");
     gtk_label_set_wrap(GTK_LABEL(manager_message), TRUE);
     gtk_box_append(GTK_BOX(box), manager_message);
     gtk_widget_set_sensitive(take, FALSE);
     gtk_widget_set_sensitive(resume, FALSE);
     manager_update_selection();
-    gtk_label_set_text(GTK_LABEL(label), "Select a session to observe");
     g_signal_connect(session_list, "row-selected", G_CALLBACK(manager_selected), NULL);
+    g_signal_connect(session_list, "row-activated", G_CALLBACK(manager_clear_attention), NULL);
     g_signal_connect(reconnect, "clicked", G_CALLBACK(reconnect_viewer), NULL);
     g_signal_connect(stop_button, "clicked", G_CALLBACK(manager_stop), NULL);
-    g_signal_connect(clear, "clicked", G_CALLBACK(manager_clear_attention), NULL);
     g_signal_connect(resize_button, "clicked", G_CALLBACK(manager_resize), NULL);
     manager_refresh(NULL);
     g_timeout_add(1000, manager_refresh, NULL);
