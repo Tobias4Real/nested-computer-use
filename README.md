@@ -100,7 +100,9 @@ session switching and Stop remain available while a desktop is unresponsive.
 Each session supports one preview connection. If a standalone preview already
 owns it, the manager displays an unavailable-viewer message; close that preview
 and click **Reconnect viewer**. It never steals the preview connection or replaces
-the session. Stopped and failed sessions remain visible until explicit cleanup.
+the session. Stopped sessions disappear from the manager list on its next refresh;
+their records and diagnostic files remain available until explicit cleanup.
+Failed sessions remain visible for inspection.
 A compositor failure terminates the session applications. Helper or session-bus
 failure retains the failed desktop for manual viewing and inspection; explicit
 stop terminates its applications. A crashed supervisor is reported as failed

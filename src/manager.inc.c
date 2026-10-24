@@ -187,6 +187,10 @@ static void manager_reply(GObject *source, GAsyncResult *res, gpointer data) {
         size_t count = array_length(sessions);
         for (size_t i = 0; i < count; i++) {
             struct json_object *session = json_object_array_get_idx(sessions, i);
+            const char *state = json_string(session, "state");
+            /* Retain terminal records for diagnosis, outside the active list. */
+            if (!strcmp(state, "stopped") || !strcmp(state, "cleaned"))
+                continue;
             const char *id = json_string(session, "session_id");
             g_hash_table_add(seen, (gpointer)id);
             GtkWidget *row = g_hash_table_lookup(session_rows, id);
@@ -238,8 +242,8 @@ static void manager_reply(GObject *source, GAsyncResult *res, gpointer data) {
                 gtk_list_box_remove(GTK_LIST_BOX(session_list), value);
                 g_hash_table_iter_remove(&it);
             }
+        manager_set_message("");
         g_hash_table_unref(seen);
-        manager_set_message(count ? "" : "No sessions. Agent-created desktops will appear here.");
     } else if (!listing) {
         manager_set_message("Done");
     }
@@ -326,7 +330,7 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
         ".ncu-session-sidebar { background-color: @theme_base_color;"
         " border: 1px solid alpha(currentColor, 0.15); border-radius: 10px; }"
         ".ncu-session-list { background: transparent; padding: 8px; }"
-        ".ncu-session-list > row { border-radius: 7px; margin-bottom: 2px;"
+        ".ncu-session-list > row { border-radius: 7px; margin-bottom: 6px;"
         " padding: 0; border: 1px solid alpha(@theme_fg_color, 0.18); background: transparent; }"
         ".ncu-session-list > row:hover { background-color: alpha(currentColor, 0.07); }"
         ".ncu-session-list > row:selected { background-color: alpha(@theme_selected_bg_color, 0.12);"
