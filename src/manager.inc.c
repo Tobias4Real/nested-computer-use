@@ -3,6 +3,10 @@
 static const char *manager_cli;
 static GtkWidget *session_list, *manager_message, *stop_button, *resize_button;
 static GtkWidget *desktop_width, *desktop_height, *reconnect;
+static GtkWidget *session_details;
+enum { DETAIL_NAME, DETAIL_STATE, DETAIL_CONTROL, DETAIL_OWNER, DETAIL_TASK,
+       DETAIL_WINDOWS, DETAIL_ATTENTION, DETAIL_ERROR, DETAIL_COUNT };
+static GtkWidget *detail_keys[DETAIL_COUNT], *detail_values[DETAIL_COUNT];
 static GHashTable *session_rows;
 static bool refreshing;
 
@@ -29,11 +33,91 @@ static bool session_viewable(struct json_object *session) {
     return !strcmp(state, "running") ||
            (!strcmp(state, "failed") && json_object_get_boolean(json_member(session, "viewable")));
 }
+/* Show one actionable state; retain all underlying fields in the details. */
+static const char *manager_session_state(struct json_object *session, const char **style) {
+    const char *state = json_string(session, "state");
+    *style = NULL;
+    if (!strcmp(state, "failed")) {
+        *style = "error";
+        return "Failed";
+    }
+    if (json_member(session, "attention")) {
+        *style = "attention";
+        return "Needs you";
+    }
+    if (!strcmp(state, "stopped") || !strcmp(state, "cleaned"))
+        return "Stopped";
+    if (!strcmp(state, "starting"))
+        return "Starting";
+    if (!strcmp(state, "stopping"))
+        return "Stopping";
+    if (!strcmp(state, "running")) {
+        if (!strcmp(json_string(session, "mode"), "agent"))
+            return "Agent control";
+        if (!strcmp(json_string(session, "mode"), "manual"))
+            return "Manual control";
+    }
+    *style = "error";
+    return "Unavailable";
+}
+static void manager_detail(int field, const char *value) {
+    bool visible = value && *value;
+    gtk_widget_set_visible(detail_keys[field], visible);
+    gtk_widget_set_visible(detail_values[field], visible);
+    if (g_strcmp0(gtk_label_get_text(GTK_LABEL(detail_values[field])), value ? value : ""))
+        gtk_label_set_text(GTK_LABEL(detail_values[field]), value ? value : "");
+}
+static void manager_update_details(struct json_object *session) {
+    const char *state = json_string(session, "state");
+    bool running = !strcmp(state, "running");
+    const char *state_text = !strcmp(state, "stopped") || !strcmp(state, "cleaned") ? "Stopped"
+                           : running ? "Running"
+                           : !strcmp(state, "starting") ? "Starting"
+                           : !strcmp(state, "stopping") ? "Stopping"
+                           : !strcmp(state, "failed") ? "Failed" : "Unavailable";
+    const char *mode = json_string(session, "mode");
+    manager_detail(DETAIL_NAME, json_string(session, "name"));
+    manager_detail(DETAIL_STATE, state_text);
+    manager_detail(DETAIL_CONTROL, running ? (!strcmp(mode, "agent") ? "Agent control"
+                                            : !strcmp(mode, "manual") ? "Manual control"
+                                            : "Unavailable") : "");
+    manager_detail(DETAIL_OWNER, running ? json_string(session, "owner") : "");
+    manager_detail(DETAIL_TASK, json_string(session, "task"));
+    GString *windows_text = g_string_new(NULL);
+    struct json_object *windows = json_member(session, "windows");
+    for (size_t i = 0; i < array_length(windows); i++) {
+        const char *title = json_string(json_object_array_get_idx(windows, i), "title");
+        if (*title)
+            g_string_append_printf(windows_text, "%s%s", windows_text->len ? ", " : "", title);
+    }
+    struct json_object *apps = json_member(json_member(session, "applications"), "applications");
+    bool has_windows = windows_text->len > 0;
+    if (!has_windows)
+        for (size_t i = 0; i < array_length(apps); i++) {
+            struct json_object *app = json_object_array_get_idx(apps, i);
+            struct json_object *argv = json_member(app, "argv");
+            if (!json_member(app, "returncode") && array_length(argv))
+                g_string_append_printf(windows_text, "%s%s", windows_text->len ? ", " : "",
+                                       json_object_get_string(json_object_array_get_idx(argv, 0)));
+        }
+    gtk_label_set_text(GTK_LABEL(detail_keys[DETAIL_WINDOWS]), has_windows ? "Windows" : "Applications");
+    manager_detail(DETAIL_WINDOWS, windows_text->str);
+    g_string_free(windows_text, TRUE);
+    manager_detail(DETAIL_ATTENTION, json_string(json_member(session, "attention"), "message"));
+    /* Registry errors can outlive the failed probe, including after a normal stop. */
+    gtk_label_set_text(GTK_LABEL(detail_keys[DETAIL_ERROR]),
+                       !strcmp(state, "failed") ? "Error" : "Last diagnostic");
+    manager_detail(DETAIL_ERROR, json_string(session, "error"));
+}
 static void manager_update_selection(void) {
     GtkWidget *row = selected_id ? g_hash_table_lookup(session_rows, selected_id) : NULL;
     struct json_object *session = row ? g_object_get_data(G_OBJECT(row), "session") : NULL;
     const char *state = json_string(session, "state");
     bool running = !strcmp(state, "running");
+    gtk_widget_set_visible(session_details, session != NULL);
+    if (session)
+        manager_update_details(session);
+
     gtk_widget_set_sensitive(stop_button, running || !strcmp(state, "failed"));
     gtk_widget_set_sensitive(resize_button, running);
     gtk_widget_set_sensitive(desktop_width, running);
@@ -106,62 +190,40 @@ static void manager_reply(GObject *source, GAsyncResult *res, gpointer data) {
             const char *id = json_string(session, "session_id");
             g_hash_table_add(seen, (gpointer)id);
             GtkWidget *row = g_hash_table_lookup(session_rows, id);
-            GtkWidget *text;
             if (!row) {
                 row = gtk_list_box_row_new();
-                text = gtk_label_new("");
-                gtk_label_set_xalign(GTK_LABEL(text), 0);
-                gtk_label_set_wrap(GTK_LABEL(text), TRUE);
-                gtk_widget_set_margin_start(text, 12);
-                gtk_widget_set_margin_end(text, 12);
-                gtk_widget_set_margin_top(text, 10);
-                gtk_widget_set_margin_bottom(text, 10);
-                gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), text);
+                GtkWidget *content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+                gtk_widget_set_size_request(content, -1, 44);
+                gtk_widget_set_margin_start(content, 12);
+                gtk_widget_set_margin_end(content, 12);
+                GtkWidget *name = gtk_label_new("");
+                gtk_label_set_xalign(GTK_LABEL(name), 0);
+                gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+                gtk_label_set_width_chars(GTK_LABEL(name), 1);
+                gtk_widget_set_hexpand(name, TRUE);
+                gtk_widget_add_css_class(name, "ncu-session-name");
+                GtkWidget *state_label = gtk_label_new("");
+                gtk_widget_add_css_class(state_label, "ncu-session-state");
+                gtk_box_append(GTK_BOX(content), name);
+                gtk_box_append(GTK_BOX(content), state_label);
+                gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), content);
                 g_object_set_data_full(G_OBJECT(row), "session-id", g_strdup(id), g_free);
-                g_object_set_data(G_OBJECT(row), "text", text);
+                g_object_set_data(G_OBJECT(row), "name", name);
+                g_object_set_data(G_OBJECT(row), "state-label", state_label);
                 g_hash_table_insert(session_rows, g_strdup(id), row);
                 gtk_list_box_append(GTK_LIST_BOX(session_list), row);
-            } else
-                text = g_object_get_data(G_OBJECT(row), "text");
-            g_object_set_data_full(G_OBJECT(row), "session", json_object_get(session), json_destroy);
-            GString *details = g_string_new(NULL);
-            const char *status = json_string(session, "status");
-            const char *health = json_string(session, "health");
-            const char *state = json_string(session, "state");
-            const char *mode = json_string(session, "mode");
-            g_string_append_printf(details, "%s\n%s", json_string(session, "name"), status);
-            if (*health && strcmp(status, health))
-                g_string_append_printf(details, " · %s", health);
-            const char *ownership = !strcmp(state, "stopped") ? "No active desktop"
-                                    : !strcmp(mode, "agent") ? "Agent control"
-                                    : !strcmp(mode, "manual") ? "Manual / paused"
-                                                             : "Control unavailable";
-            if (!strcmp(state, "stopped"))
-                g_string_append_printf(details, "\n%s\nOwner: %s\n", ownership, json_string(session, "owner"));
-            else
-                g_string_append_printf(details, "\n%s · %s\n", ownership, json_string(session, "owner"));
-            if (*json_string(session, "task"))
-                g_string_append_printf(details, "%s\n", json_string(session, "task"));
-            struct json_object *windows = json_member(session, "windows");
-            for (size_t j = 0; j < array_length(windows); j++) {
-                struct json_object *w = json_object_array_get_idx(windows, j);
-                g_string_append_printf(details, "%s%s", j ? ", " : "", json_string(w, "title"));
             }
-            struct json_object *apps = json_member(json_member(session, "applications"), "applications");
-            if (!array_length(windows))
-                for (size_t j = 0; j < array_length(apps); j++) {
-                    struct json_object *app = json_object_array_get_idx(apps, j);
-                    if (json_member(app, "returncode"))
-                        continue;
-                    struct json_object *argv = json_member(app, "argv");
-                    if (array_length(argv))
-                        g_string_append_printf(details, "%s ", json_object_get_string(json_object_array_get_idx(argv, 0)));
-                }
-            const char *message = json_string(json_member(session, "attention"), "message");
-            if (*message)
-                g_string_append_printf(details, "\nNeeds attention: %s", message);
-            gtk_label_set_text(GTK_LABEL(text), details->str);
-            g_string_free(details, TRUE);
+            GtkWidget *name = g_object_get_data(G_OBJECT(row), "name");
+            GtkWidget *state_label = g_object_get_data(G_OBJECT(row), "state-label");
+            gtk_label_set_text(GTK_LABEL(name), json_string(session, "name"));
+            gtk_widget_set_tooltip_text(name, json_string(session, "name"));
+            const char *style;
+            gtk_label_set_text(GTK_LABEL(state_label), manager_session_state(session, &style));
+            gtk_widget_remove_css_class(state_label, "error");
+            gtk_widget_remove_css_class(state_label, "attention");
+            if (style)
+                gtk_widget_add_css_class(state_label, style);
+            g_object_set_data_full(G_OBJECT(row), "session", json_object_get(session), json_destroy);
             if (!g_strcmp0(selected_id, id) && !session_viewable(session) && v->session_id) {
                 viewer_disconnect();
             }
@@ -264,12 +326,16 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
         ".ncu-session-sidebar { background-color: @theme_base_color;"
         " border: 1px solid alpha(currentColor, 0.15); border-radius: 10px; }"
         ".ncu-session-list { background: transparent; padding: 8px; }"
-        ".ncu-session-list > row { border-radius: 8px; margin-bottom: 8px;"
-        " border: 1px solid alpha(currentColor, 0.12);"
-        " background-color: alpha(currentColor, 0.035); }"
+        ".ncu-session-list > row { border-radius: 7px; margin-bottom: 2px;"
+        " padding: 0; border: 1px solid alpha(@theme_fg_color, 0.18); background: transparent; }"
         ".ncu-session-list > row:hover { background-color: alpha(currentColor, 0.07); }"
-        ".ncu-session-list > row:selected { background-color: @theme_selected_bg_color;"
-        " color: @theme_selected_fg_color; }");
+        ".ncu-session-list > row:selected { background-color: alpha(@theme_selected_bg_color, 0.12);"
+        " border-color: alpha(@theme_selected_bg_color, 0.4); color: @theme_fg_color;"
+        " box-shadow: none; }"
+        ".ncu-session-name { font-weight: 600; }"
+        ".ncu-session-state { font-size: 0.85em; color: alpha(@theme_fg_color, 0.65); }"
+        ".ncu-session-state.attention { color: @warning_color; }"
+        ".ncu-session-state.error { color: @error_color; }");
     gtk_style_context_add_provider_for_display(gtk_widget_get_display(box),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
@@ -287,7 +353,7 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
     gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(session_list), TRUE);
     GtkWidget *scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), session_list);
-    gtk_widget_set_size_request(scroll, 260, -1);
+    gtk_widget_set_size_request(scroll, 300, -1);
     gtk_widget_set_vexpand(scroll, TRUE);
     gtk_box_append(GTK_BOX(sidebar), scroll);
     gtk_paned_set_start_child(GTK_PANED(pane), sidebar);
@@ -295,6 +361,45 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
     GtkWidget *desktop = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_box_append(GTK_BOX(desktop), bar);
     gtk_box_append(GTK_BOX(desktop), picture);
+    session_details = gtk_expander_new("Session details");
+    GtkWidget *details_grid = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(details_grid), 16);
+    gtk_grid_set_row_spacing(GTK_GRID(details_grid), 8);
+    gtk_widget_set_margin_top(details_grid, 12);
+    const char *keys[DETAIL_COUNT] = {
+        "Name", "State", "Control", "Owner", "Task", "Windows", "Attention", "Error"
+    };
+    for (int i = 0; i < DETAIL_COUNT; i++) {
+        detail_keys[i] = gtk_label_new(keys[i]);
+        gtk_label_set_xalign(GTK_LABEL(detail_keys[i]), 0);
+        gtk_widget_set_valign(detail_keys[i], GTK_ALIGN_START);
+        gtk_widget_add_css_class(detail_keys[i], "dim-label");
+        detail_values[i] = gtk_label_new("");
+        gtk_label_set_xalign(GTK_LABEL(detail_values[i]), 0);
+        gtk_label_set_wrap(GTK_LABEL(detail_values[i]), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(detail_values[i]), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_selectable(GTK_LABEL(detail_values[i]), TRUE);
+        gtk_widget_set_hexpand(detail_values[i], TRUE);
+        gtk_widget_set_valign(detail_values[i], GTK_ALIGN_START);
+        gtk_grid_attach(GTK_GRID(details_grid), detail_keys[i], 0, i, 1, 1);
+        gtk_grid_attach(GTK_GRID(details_grid), detail_values[i], 1, i, 1, 1);
+    }
+    gtk_widget_add_css_class(detail_values[DETAIL_NAME], "heading");
+    /* Bound wrapped details independently of the paned window's minimum size.
+     * Otherwise GTK can measure the grid at a very narrow width and require
+     * hundreds of pixels of height during hover/style size negotiation. */
+    GtkWidget *details_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(details_scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(details_scroll), TRUE);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(details_scroll), 240);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(details_scroll), details_grid);
+    gtk_expander_set_child(GTK_EXPANDER(session_details), details_scroll);
+    gtk_widget_set_margin_start(session_details, 12);
+    gtk_widget_set_margin_end(session_details, 12);
+    gtk_widget_set_margin_top(session_details, 8);
+    gtk_widget_set_margin_bottom(session_details, 8);
+    gtk_box_append(GTK_BOX(desktop), session_details);
     gtk_paned_set_end_child(GTK_PANED(pane), desktop);
     gtk_widget_set_vexpand(pane, TRUE);
     gtk_box_append(GTK_BOX(box), pane);
