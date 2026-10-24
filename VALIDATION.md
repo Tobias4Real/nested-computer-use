@@ -1,4 +1,18 @@
-# Validation record — 2026-10-23
+# Validation record — 2026-10-24
+
+## Failed-session stop clears reconnect eligibility
+
+The client build, all 18 unit tests, the native manager eligibility test, and
+background-session integration passed. The live regression kills a helper,
+waits for its failed desktop to remain viewable, stops the session, and verifies
+that both the registry response and supervisor lifecycle clear `viewable`.
+Unit tests cover repeated stop, persisted records, and repair of legacy stopped
+or cleaned records carrying a stale true flag. The native predicate test verifies
+that terminal states reject reconnect even with stale metadata, while running
+sessions and viewable failed sessions remain eligible. It opens no host window.
+Log: `build/failed-stop-viewable-validation.log`.
+
+## Previous record — 2026-10-23
 
 ## Stopped-session presentation
 

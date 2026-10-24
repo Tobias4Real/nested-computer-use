@@ -20,8 +20,9 @@ static struct json_object *json_member(struct json_object *o, const char *key) {
     return value;
 }
 static bool session_viewable(struct json_object *session) {
-    return session && (!strcmp(json_string(session, "state"), "running") ||
-                       json_object_get_boolean(json_member(session, "viewable")));
+    const char *state = json_string(session, "state");
+    return !strcmp(state, "running") ||
+           (!strcmp(state, "failed") && json_object_get_boolean(json_member(session, "viewable")));
 }
 static void manager_update_selection(void) {
     GtkWidget *row = selected_id ? g_hash_table_lookup(session_rows, selected_id) : NULL;

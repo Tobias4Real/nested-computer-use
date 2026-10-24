@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 /usr/bin/python3 -m compileall -q src tests
 /usr/bin/python3 tests/unit.py
+/usr/bin/python3 tests/manager_lifecycle.py
 /usr/bin/python3 tests/texture_release.py
 /usr/bin/python3 tests/background_sessions.py
 /usr/bin/python3 tests/input_events.py

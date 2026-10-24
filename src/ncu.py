@@ -229,7 +229,7 @@ def serve(runtime, backend, width, height, host, metadata=None):
     atexit.register(cleanup)
 
     def stop(signum, frame):
-        lifecycle["state"] = "stopped"
+        lifecycle.update(state="stopped", viewable=False)
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
@@ -373,7 +373,7 @@ def serve(runtime, backend, width, height, host, metadata=None):
                     with cleanup_lock:
                         r = dict(state=lifecycle["state"], applications=[dict(info, returncode=p.returncode if cleaned else application_returncode(p)) for info, p in zip(child_info, children)])
                 elif op == "stop":
-                    lifecycle["state"] = "stopped"
+                    lifecycle.update(state="stopped", viewable=False)
                     try:
                         bridge.rpc("mode", agent=False)
                     except Exception:
@@ -538,7 +538,7 @@ def stop_session(path, allow_missing=False):
         for fd in handles:
             os.close(fd)
     if runtime.exists():
-        (runtime / "lifecycle.json").write_text(json.dumps(dict(state="stopped")) + "\n")
+        (runtime / "lifecycle.json").write_text(json.dumps(dict(state="stopped", viewable=False)) + "\n")
 
 
 def main():

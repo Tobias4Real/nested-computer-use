@@ -136,6 +136,8 @@ class Registry:
                         item["applications"] = request(item["manifest"], dict(op="applications"))
                     except OSError:
                         pass
+        if item["state"] in ("stopped", "cleaned"):
+            item["viewable"] = False
         item.setdefault("health", item["state"])
         item["status"] = "Needs attention" if item.get("attention") else item["state"]
         with self.lock:
@@ -145,6 +147,10 @@ class Registry:
                 self.save()
             elif current and current["state"] not in ("stopped", "cleaned") and item["state"] in ("stopped", "failed"):
                 current.update(state=item["state"], error=item.get("error"), viewable=item.get("viewable", False))
+                self.save()
+            # Repair records written before stop cleared failed-session flags.
+            if current and current["state"] in ("stopped", "cleaned") and current.get("viewable"):
+                current["viewable"] = False
                 self.save()
         return item
 
@@ -201,7 +207,7 @@ class Registry:
         # available to stop them; never signal a stale manifest PID.
         stop_session(path, allow_missing=True)
         with self.lock:
-            self.records[sid].update(state="stopped", stopped_at=time.time(), attention=None)
+            self.records[sid].update(state="stopped", stopped_at=time.time(), attention=None, viewable=False)
             self.save()
         return self.inspect(sid)
 

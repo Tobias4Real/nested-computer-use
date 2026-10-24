@@ -285,6 +285,17 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         assert call("get_session", session_id=sid1)["state"] == "failed"
         assert call("get_session", session_id=sid2)["state"] == "running"
         passed("Closing the manager leaves sessions and applications running")
+        sid4 = call("create_session", name="Helper stop regression", request_id="helper-stop")["session_id"]
+        sessions.append(sid4)
+        fourth_path = Path(call("get_session", session_id=sid4)["manifest"])
+        paths.append(fourth_path)
+        os.kill(read_session(fourth_path)["helper_pid"], signal.SIGKILL)
+        wait(lambda: (s := call("get_session", session_id=sid4))["state"] == "failed" and s.get("viewable"), "failed session remains viewable")
+        stopped = call("stop_session", session_id=sid4)
+        assert stopped["state"] == "stopped" and stopped["viewable"] is False, stopped
+        assert call("get_session", session_id=sid4)["viewable"] is False
+        assert json.loads((fourth_path.parent / "lifecycle.json").read_text())["viewable"] is False
+        passed("Stopping a helper-failed desktop clears viewability in the registry and supervisor lifecycle")
         # An application may leave a descendant after its launch process exits.
         # Listing that exit must not prevent stop from terminating the descendant.
         detached = call("launch_app", session_id=sid2, argv=["/usr/bin/python3", "-c",

@@ -279,6 +279,32 @@ class BackgroundSessions(unittest.TestCase):
                     registry.create(dict(args, width=640))
             self.assertEqual(len(Registry(directory).records), 1)
 
+    def test_stop_clears_failed_session_viewability(self):
+        from broker import Registry
+        with tempfile.TemporaryDirectory() as directory:
+            registry = Registry(directory)
+            registry.records["failed"] = dict(state="failed", viewable=True, manifest="/unused/session.json")
+            with patch("ncu.stop_session") as stop:
+                result = registry.stop("failed")
+                self.assertEqual(result["state"], "stopped")
+                self.assertFalse(result["viewable"])
+                self.assertFalse(Registry(directory).inspect("failed")["viewable"])
+                self.assertFalse(registry.stop("failed")["viewable"])
+                stop.assert_called_once()
+
+    def test_legacy_terminal_records_are_not_viewable(self):
+        from broker import Registry
+        with tempfile.TemporaryDirectory() as directory:
+            registry = Registry(directory)
+            for state in ("stopped", "cleaned"):
+                registry.records[state] = dict(state=state, viewable=True, manifest="/unused/session.json")
+            registry.save()
+            with patch("ncu.request") as request:
+                for state in ("stopped", "cleaned"):
+                    self.assertFalse(registry.inspect(state)["viewable"])
+                request.assert_not_called()
+            self.assertTrue(all(not r["viewable"] for r in Registry(directory).records.values()))
+
     def test_profile_expansion_and_endpoint_protection(self):
         from broker import resolve_profile
         with tempfile.TemporaryDirectory() as directory:
