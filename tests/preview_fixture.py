@@ -1,11 +1,12 @@
 """Animated input receiver for the buffer preview integration test."""
-import gi, json, os, time
+import gi, json, os, sys, time
 from pathlib import Path
 
 gi.require_version('Gtk', '3.0')
 from gi.repository import Gtk, Gdk, GLib
-GLib.set_prgname('preview-target')
-window = Gtk.Window(title='preview-target')
+app_id = sys.argv[1] if len(sys.argv)>1 else 'preview-target'
+GLib.set_prgname(app_id)
+window = Gtk.Window(title=app_id)
 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
 window.add(box)
 button = Gtk.Button(label='Increment')
@@ -20,7 +21,7 @@ canvas.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE
                   Gdk.EventMask.KEY_RELEASE_MASK)
 box.pack_start(canvas, True, True, 0)
 state = dict(clicks=0, entry='', events=[], draws=0)
-path = Path(os.environ['XDG_RUNTIME_DIR']) / 'preview-target.json'
+path = Path(os.environ['XDG_RUNTIME_DIR']) / (app_id+'.json')
 
 def save():
     state['entry'] = entry.get_text()
@@ -42,7 +43,8 @@ def event(widget, e):
     if e.type in (Gdk.EventType.KEY_PRESS, Gdk.EventType.KEY_RELEASE): record['key'] = e.keyval
     if e.type in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE): record['button'] = e.button
     if e.type == Gdk.EventType.SCROLL: record['scroll'] = e.direction.value_name
-    if e.type == Gdk.EventType.MOTION_NOTIFY: record.update(x=e.x, y=e.y)
+    if e.type in (Gdk.EventType.MOTION_NOTIFY, Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
+        record.update(x=e.x, y=e.y)
     state['events'] = (state['events'] + [record])[-500:]
     save()
     return False

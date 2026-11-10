@@ -1,3 +1,37 @@
+# Batched pointer-event ordering fix — 2026-11-10
+
+Host relative-motion callbacks and delayed GTK button delivery previously let
+movement after a press reach the session before that press. The viewer now
+records native button boundaries with an owned host pointer and drains only the
+motion prefix preceding the next unhandled GTK button. Buttons outside the
+picture consume their boundaries without forwarding input; ownership cleanup
+releases the monitor and discards obsolete input events. No crates, protocols or
+host-display dispatcher were added.
+
+A Rust production-queue test covers press/release boundaries and identical
+millisecond timestamps. The preview integration test pauses only its disposable
+viewer, batches movement/press/movement/release, and checks the receiver's actual
+press and release coordinates. Both normal and identical timestamps passed,
+along with the existing Blender restoration, ownership and GPU/SHM regressions.
+The receiver is a test fixture launched inside the disposable child session.
+
+The original review reproducer inferred the press location from Blender's final
+cursor. A wire trace after this fix confirms correct forwarded ordering, but
+that final-cursor assertion still includes legitimate post-press motion when
+Blender never acquires a pointer lock for the short batched click. The committed
+regression therefore observes the position at button delivery directly.
+
+Final validation: `scripts/validate.sh` passed end to end, including formatting,
+Clippy, eight normal Rust unit tests, 20 Python tests, direct DMA-BUF/SHM lifetime
+checks, manager/input/preview tests, application tests, isolation and failure
+cleanup. The display-dependent ninth Rust test ran explicitly through the
+interop runner. No optional-application skips were reported.
+Log: `build/batch-order-validation.log`.
+
+The receiver-coordinate regression also failed at the new press-position
+assertion against the preserved C viewer, confirming that it detects the
+pre-existing bug. Log: `build/batch-baseline-regression.log`.
+
 # Native Rust viewer cutover — 2026-11-10
 
 The production `build/ncu-preview` now implements the manager, standalone UI,

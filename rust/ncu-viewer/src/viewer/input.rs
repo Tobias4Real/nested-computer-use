@@ -32,6 +32,24 @@ impl Core {
                 xkb_state_new(self.keymap)
             };
         }
+        unsafe {
+            if !self.button_monitor.is_null() {
+                if wl_proxy_get_version(self.button_monitor) >= 3 {
+                    wl_pointer_release(self.button_monitor);
+                    self.button_monitor = null_mut();
+                } else {
+                    destroy(&mut self.button_monitor);
+                }
+            }
+        }
+        self.monitor_on_window = false;
+        // Ownership changes invalidate both motion and its button boundaries.
+        self.host_events.0.borrow_mut().retain(|event| {
+            matches!(
+                event,
+                Event::WlRegistryGlobal { .. } | Event::WlRegistryGlobalRemove { .. }
+            )
+        });
         self.nested_locked = false;
         self.pointer_phase = 0;
         self.keys.fill(false);
@@ -195,6 +213,18 @@ impl Core {
             })
     }
     pub(super) unsafe fn ensure_relative(&mut self) {
+        if self.button_monitor.is_null() {
+            if let Some(device) = gtk::prelude::WidgetExt::display(&self.window)
+                .default_seat()
+                .and_then(|seat| seat.pointer())
+            {
+                let seat = gdk_wayland_device_get_wl_seat(device.to_glib_none().0);
+                if !seat.is_null() {
+                    self.button_monitor = wl_seat_get_pointer(seat);
+                    wl_pointer_listen(self.button_monitor, &self.host_events);
+                }
+            }
+        }
         let p = self.host_pointer();
         if self.relative.is_null() && !self.relative_manager.is_null() && !p.is_null() {
             self.relative =
@@ -258,8 +288,38 @@ impl Core {
         self.restore_deadline = glib::monotonic_time() + 1_000_000;
         wl_display_flush(self.host);
     }
+    pub(super) fn outside_picture_button(&mut self, event: &gdk::Event) {
+        if event.downcast_ref::<gdk::ButtonEvent>().is_none() {
+            return;
+        }
+        let on_picture = event.position().is_some_and(|(x, y)| {
+            self.window
+                .pick(x, y, gtk::PickFlags::DEFAULT)
+                .is_some_and(|widget| widget == self.picture || widget.is_ancestor(&self.picture))
+        });
+        // GTK's implicit grab keeps image drags targeted at the picture even
+        // when their coordinates leave it. Let its controller handle them.
+        if on_picture || self.buttons != 0 {
+            return;
+        }
+        self.process_host_events();
+        consume_button(
+            &self.host_events,
+            self.button_monitor,
+            event.time(),
+            event.event_type() == gdk::EventType::ButtonPress,
+        );
+    }
     pub(super) fn input(&mut self, event: &gdk::Event) -> glib::Propagation {
         self.process_host_events();
+        if event.downcast_ref::<gdk::ButtonEvent>().is_some() {
+            consume_button(
+                &self.host_events,
+                self.button_monitor,
+                event.time(),
+                event.event_type() == gdk::EventType::ButtonPress,
+            );
+        }
         unsafe {
             use glib::Propagation::{Proceed, Stop};
             let kind = event.event_type();

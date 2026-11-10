@@ -12,8 +12,8 @@ interfaces = {}
 for path in [Path('/usr/share/wayland/wayland.xml'), *sorted((root / 'protocols').glob('*.xml'))]:
     for interface in ET.parse(path).getroot().findall('interface'):
         interfaces[interface.attrib['name']] = interface
-selected = {'wl_display', 'wl_registry', 'wl_callback', 'wl_output', 'wl_shm', 'wl_shm_pool', 'wl_buffer', 'wl_surface', 'ncu_control_v1', 'zwlr_screencopy_manager_v1', 'zwlr_screencopy_frame_v1', 'zwp_linux_dmabuf_v1', 'zwp_linux_buffer_params_v1', 'zwlr_virtual_pointer_manager_v1', 'zwlr_virtual_pointer_v1', 'zwp_virtual_keyboard_manager_v1', 'zwp_virtual_keyboard_v1', 'zwp_relative_pointer_manager_v1', 'zwp_relative_pointer_v1', 'zwp_pointer_constraints_v1', 'zwp_locked_pointer_v1'}
-listeners = {'wl_registry', 'wl_callback', 'wl_output', 'ncu_control_v1', 'zwlr_screencopy_frame_v1', 'zwp_linux_dmabuf_v1', 'zwp_linux_buffer_params_v1', 'zwp_relative_pointer_v1', 'zwp_locked_pointer_v1'}
+selected = {'wl_seat', 'wl_pointer', 'wl_display', 'wl_registry', 'wl_callback', 'wl_output', 'wl_shm', 'wl_shm_pool', 'wl_buffer', 'wl_surface', 'ncu_control_v1', 'zwlr_screencopy_manager_v1', 'zwlr_screencopy_frame_v1', 'zwp_linux_dmabuf_v1', 'zwp_linux_buffer_params_v1', 'zwlr_virtual_pointer_manager_v1', 'zwlr_virtual_pointer_v1', 'zwp_virtual_keyboard_manager_v1', 'zwp_virtual_keyboard_v1', 'zwp_relative_pointer_manager_v1', 'zwp_relative_pointer_v1', 'zwp_pointer_constraints_v1', 'zwp_locked_pointer_v1'}
+listeners = {'wl_pointer', 'wl_registry', 'wl_callback', 'wl_output', 'ncu_control_v1', 'zwlr_screencopy_frame_v1', 'zwp_linux_dmabuf_v1', 'zwp_linux_buffer_params_v1', 'zwp_relative_pointer_v1', 'zwp_locked_pointer_v1'}
 def camel(s):
     return ''.join(x.capitalize() for x in s.split('_'))
 def typ(a):

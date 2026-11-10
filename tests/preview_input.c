@@ -55,6 +55,8 @@ int main(int argc, char **argv) {
         zwlr_virtual_pointer_manager_v1_create_virtual_pointer(manager, seat);
     setvbuf(stdout, NULL, _IOLBF, 0);
     puts("ready");
+    bool frozen = false;
+    uint32_t frozen_ms = 0;
     char line[256], op[32];
     while (fgets(line, sizeof(line), stdin)) {
         double x = 0, y = 0;
@@ -63,7 +65,17 @@ int main(int argc, char **argv) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         uint32_t ms = now.tv_sec * 1000 + now.tv_nsec / 1000000;
-        if (!strcmp(op, "move")) {
+        if (!strcmp(op, "freeze-time")) {
+            frozen = true;
+            frozen_ms = ms;
+        } else if (!strcmp(op, "live-time")) {
+            frozen = false;
+        }
+        if (frozen)
+            ms = frozen_ms;
+        if (!strcmp(op, "freeze-time") || !strcmp(op, "live-time")) {
+            /* Test batching independently of timestamp granularity. */
+        } else if (!strcmp(op, "move")) {
             assert(width && height);
             zwlr_virtual_pointer_v1_motion_absolute(pointer, ms, x, y, width, height);
         } else if (!strcmp(op, "relative")) {

@@ -32,7 +32,11 @@ No extra async runtime, host Wayland dispatcher or service is introduced.
   frame-clock/damage-driven capture, GPU fallback and diagnostics.
 - `viewer/input.rs`: manual ownership/arming/epoch handling, borrowed GTK host
   keymap, repeat suppression, modifiers/buttons/scrolling, letterbox/scale
-  mapping, relative motion, pointer locking and cursor restoration.
+  mapping, relative motion, pointer locking and cursor restoration. An owned
+  host `wl_pointer` records button boundaries alongside relative motion. Later
+  motion stays queued until GTK handles the corresponding button, including
+  buttons targeted at the toolbar/sidebar. GDK retains host-display dispatch;
+  its borrowed seat/pointer and their listeners are never replaced.
 - `viewer/render.rs`: three-slot GBM/SHM pool, DMA-BUF negotiation/import, SHM
   mapping/format/orientation and allocation retirement. Allocations retain their
   GBM device and file descriptors until the renderer releases their textures.

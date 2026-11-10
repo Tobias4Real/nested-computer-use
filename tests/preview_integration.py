@@ -227,6 +227,48 @@ try:
     raw('button 274 0')
     wait(lambda: not stats()['nested_locked'] and stats()['pointer_phase']==4,'final restoration')
     passed('Repeated middle clicks preserve restored cursor and rotation; subsequent motion stays continuous')
+    # A newly mapped receiver takes child focus without changing the viewer's
+    # restored relative-input phase. Observe the actual press coordinates rather
+    # than inferring them from the final cursor after subsequent movement.
+    batch_pid=request(child,dict(op='launch',command=['/usr/bin/python3',str(ROOT/'tests/preview_fixture.py'),'batch-target']))['pid']
+    def batch_events():
+        return json.loads((child.parent/'batch-target.json').read_text())['events']
+    wait(lambda: any(w['app_id']=='batch-target' and w['active'] for w in request(child,dict(op='status'))['windows']), 'batch receiver focus')
+    def button_since(began, kind):
+        return next((e for e in batch_events() if e['time']>=began and e['type']==kind and e.get('button')==2), None)
+    try:
+        began=time.monotonic()
+        raw('button 274 1')
+        baseline=wait(lambda: button_since(began,'GDK_BUTTON_PRESS'),'reference press')
+        raw('button 274 0')
+        wait(lambda: button_since(began,'GDK_BUTTON_RELEASE'),'reference release')
+        for same_time in (False, True):
+            s=stats(); preview_scale=min(s['view'][2]/s['width'], s['view'][3]/s['height'])
+            assert s['pointer_phase']==4,s
+            if same_time:
+                raw('freeze-time')
+            began=time.monotonic()
+            os.kill(viewer.pid,signal.SIGSTOP)
+            try:
+                raw('relative 12 6')
+                raw('button 274 1')
+                raw('relative 60 30')
+                raw('button 274 0')
+            finally:
+                os.kill(viewer.pid,signal.SIGCONT)
+                if same_time:
+                    raw('live-time')
+            press=wait(lambda: button_since(began,'GDK_BUTTON_PRESS'),'batched press')
+            release=wait(lambda: button_since(began,'GDK_BUTTON_RELEASE'),'batched release')
+            for event, delta in ((press,(12,6)),(release,(72,36))):
+                expected=[baseline[axis]+distance/preview_scale for axis,distance in zip(('x','y'),delta)]
+                actual=[event['x'],event['y']]
+                assert all(abs(a-b)<1 for a,b in zip(actual,expected)),(same_time,event['type'],expected,actual)
+            baseline=release
+        passed('Batched relative motion preserves press/release positions, including identical timestamps')
+    finally:
+        os.kill(batch_pid,signal.SIGTERM)
+    wait(lambda: any(w['app_id']=='blender' and w['active'] for w in request(child,dict(op='status'))['windows']), 'Blender focus after batch receiver')
     raw('button 274 1')
     wait(lambda: stats()['nested_locked'] and stats()['pointer_phase']==2,'lock before revocation')
     request(child,dict(op='mode',mode='agent'))

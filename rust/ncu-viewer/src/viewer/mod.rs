@@ -50,6 +50,8 @@ struct Core {
     relative_manager: *mut Proxy,
     constraints: *mut Proxy,
     relative: *mut Proxy,
+    button_monitor: *mut Proxy,
+    monitor_on_window: bool,
     lock: *mut Proxy,
     restore_sync: *mut Proxy,
     restore_deadline: i64,
@@ -126,6 +128,26 @@ struct Core {
     session_id: String,
     stats_path: Option<String>,
 }
+// Consume only the prefix before the next native button. Keeping the boundary
+// in the queue lets the eventual GTK event release exactly its preceding motion.
+fn take_host_event(events: &Events, monitor: *mut Proxy, on_window: bool) -> Option<Event> {
+    let mut queue = events.0.borrow_mut();
+    if queue.is_empty()
+        || (on_window
+            && matches!(queue.first(), Some(Event::WlPointerButton { object, .. }) if *object == monitor))
+    {
+        None
+    } else {
+        Some(queue.remove(0))
+    }
+}
+fn consume_button(events: &Events, monitor: *mut Proxy, time: u32, down: bool) {
+    let mut queue = events.0.borrow_mut();
+    if matches!(queue.first(), Some(Event::WlPointerButton { object, time: native_time, state, .. }) if *object == monitor && *native_time == time && (*state != 0) == down)
+    {
+        queue.remove(0);
+    }
+}
 impl Viewer {
     pub fn new(window: &impl IsA<gtk::Window>, shm: bool) -> Result<Self, String> {
         assert!(gtk::is_initialized_main_thread());
@@ -165,6 +187,8 @@ impl Viewer {
                 relative_manager: null_mut(),
                 constraints: null_mut(),
                 relative: null_mut(),
+                button_monitor: null_mut(),
+                monitor_on_window: false,
                 lock: null_mut(),
                 restore_sync: null_mut(),
                 restore_deadline: 0,
@@ -278,6 +302,18 @@ impl Viewer {
             })
         });
         picture.add_controller(input);
+        // Observe buttons that target toolbar/sidebar widgets too, so their
+        // native boundaries cannot hold up the picture's relative motion.
+        let boundaries = gtk::EventControllerLegacy::new();
+        boundaries.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&core);
+        boundaries.connect_event(move |_, event| {
+            if let Some(core) = weak.upgrade() {
+                core.borrow_mut().outside_picture_button(event);
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(boundaries);
         let focus = gtk::EventControllerFocus::new();
         let weak = Rc::downgrade(&core);
         focus.connect_leave(move |_| {
@@ -473,11 +509,18 @@ impl Core {
         }
     }
     fn process_host_events(&mut self) {
-        let events = self.host_events.0.take();
-        for event in events {
-            // Host callbacks copy events while GDK dispatches its connection.
-            // Drain them before forwarding GDK input as well as on the timer:
-            // a relative motion preceding a click must reach the session first.
+        loop {
+            let event = take_host_event(
+                &self.host_events,
+                self.button_monitor,
+                self.monitor_on_window,
+            );
+            let Some(event) = event else {
+                break;
+            };
+            // Relative motion and native button boundaries share one Wayland
+            // queue. GTK delivers its buttons later: never drain motion beyond
+            // an as-yet-unhandled button, even when the timestamps are equal.
             unsafe {
                 self.event(event);
             }
@@ -842,6 +885,16 @@ impl Core {
                 }
                 self.stats();
             }
+            WlPointerEnter {
+                object, surface, ..
+            } if object == self.button_monitor => {
+                self.monitor_on_window = self.window.surface().is_some_and(|window| {
+                    gdk_wayland_surface_get_wl_surface(window.to_glib_none().0) == surface
+                });
+            }
+            WlPointerLeave { object, .. } if object == self.button_monitor => {
+                self.monitor_on_window = false;
+            }
             ZwpLockedPointerV1Locked { object } if object == self.lock => {
                 self.pointer_locked = true;
                 self.pointer_phase = 2;
@@ -1189,5 +1242,65 @@ mod interop_tests {
                 spin(&|| device.upgrade().is_none());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+    #[test]
+    fn buttons_bound_motion_even_with_identical_timestamps() {
+        let monitor = std::ptr::NonNull::<Proxy>::dangling().as_ptr();
+        let events = Events::default();
+        let motion = |dx| Event::ZwpRelativePointerV1RelativeMotion {
+            object: monitor,
+            utime_hi: 0,
+            utime_lo: 42_000,
+            dx,
+            dy: 0,
+            dx_unaccel: dx,
+            dy_unaccel: 0,
+        };
+        events.0.borrow_mut().extend([
+            motion(12),
+            Event::WlPointerButton {
+                object: monitor,
+                serial: 1,
+                time: 42,
+                button: 274,
+                state: 1,
+            },
+            motion(60),
+            Event::WlPointerButton {
+                object: monitor,
+                serial: 2,
+                time: 42,
+                button: 274,
+                state: 0,
+            },
+            motion(90),
+        ]);
+        assert!(matches!(
+            take_host_event(&events, monitor, true),
+            Some(Event::ZwpRelativePointerV1RelativeMotion { dx: 12, .. })
+        ));
+        assert!(take_host_event(&events, monitor, true).is_none());
+        // Neither a different button state nor a different timestamp releases
+        // the boundary. Once consumed, only the next prefix becomes available.
+        consume_button(&events, monitor, 42, false);
+        consume_button(&events, monitor, 43, true);
+        assert!(take_host_event(&events, monitor, true).is_none());
+        consume_button(&events, monitor, 42, true);
+        assert!(matches!(
+            take_host_event(&events, monitor, true),
+            Some(Event::ZwpRelativePointerV1RelativeMotion { dx: 60, .. })
+        ));
+        assert!(take_host_event(&events, monitor, true).is_none());
+        consume_button(&events, monitor, 42, false);
+        assert!(matches!(
+            take_host_event(&events, monitor, true),
+            Some(Event::ZwpRelativePointerV1RelativeMotion { dx: 90, .. })
+        ));
+        assert!(take_host_event(&events, monitor, true).is_none());
     }
 }

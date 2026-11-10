@@ -40,6 +40,7 @@ extern "C" {
     pub fn wl_display_flush(p: *mut Proxy) -> c_int;
     pub fn gdk_wayland_display_get_wl_display(p: *mut gtk::gdk::ffi::GdkDisplay) -> *mut Proxy;
     pub fn gdk_wayland_surface_get_wl_surface(p: *mut gtk::gdk::ffi::GdkSurface) -> *mut Proxy;
+    pub fn gdk_wayland_device_get_wl_seat(p: *mut gtk::gdk::ffi::GdkDevice) -> *mut Proxy;
     pub fn gdk_wayland_device_get_wl_pointer(p: *mut gtk::gdk::ffi::GdkDevice) -> *mut Proxy;
     pub fn gdk_wayland_device_get_xkb_keymap(p: *mut gtk::gdk::ffi::GdkDevice) -> *mut c_void;
     pub fn gdk_wayland_toplevel_set_application_id(
