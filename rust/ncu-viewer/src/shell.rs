@@ -22,7 +22,6 @@ pub struct Shell {
     records: RefCell<BTreeMap<String, Value>>,
     rows: RefCell<BTreeMap<String, gtk::ListBoxRow>>,
     list: gtk::ListBox,
-    message: gtk::Label,
     stack: gtk::Stack,
     status: adw::StatusPage,
     toasts: adw::ToastOverlay,
@@ -34,6 +33,7 @@ pub struct Shell {
     width: gtk::SpinButton,
     height: gtk::SpinButton,
     refreshing: Cell<bool>,
+    refresh_error: RefCell<Option<String>>,
     closed: Cell<bool>,
     failure: Cell<bool>,
     connected: Cell<bool>,
@@ -106,8 +106,7 @@ impl Shell {
         let stack: gtk::Stack = builder.object("desktop").unwrap();
         stack.add_named(&viewer.picture, Some("desktop"));
         let status = adw::StatusPage::builder()
-            .title("Select a session")
-            .description("Viewing a desktop leaves control with its current owner.")
+            .title("No session selected")
             .icon_name("computer-symbolic")
             .build();
         stack.add_named(&status, Some("status"));
@@ -151,7 +150,6 @@ impl Shell {
             records: RefCell::default(),
             rows: RefCell::default(),
             list: builder.object("sessions").unwrap(),
-            message: builder.object("message").unwrap(),
             stack,
             status,
             toasts,
@@ -163,6 +161,7 @@ impl Shell {
             width,
             height,
             refreshing: Cell::new(false),
+            refresh_error: RefCell::default(),
             closed: Cell::new(false),
             failure: Cell::new(false),
             connected: Cell::new(false),
@@ -305,15 +304,11 @@ impl Shell {
         self.viewer.disconnect();
     }
     fn operation(self: &Rc<Self>, payload: Value) {
-        let ticket = self.selection.borrow().ticket();
         let weak = Rc::downgrade(self);
         self.broker.as_ref().unwrap().call(payload, move |result| {
             if let Some(this) = weak.upgrade() {
-                if this.selection.borrow().accepts(&ticket) {
-                    this.message.set_text(match &result {
-                        Ok(_) => "Done",
-                        Err(error) => error,
-                    });
+                if let Err(error) = result {
+                    this.toasts.add_toast(adw::Toast::new(&error));
                 }
                 this.refresh();
             }
@@ -334,15 +329,24 @@ impl Shell {
                 match result {
                     Ok(reply) => {
                         if let Some(sessions) = reply["structuredContent"]["sessions"].as_array() {
+                            this.refresh_error.borrow_mut().take();
                             this.populate(sessions);
                         } else {
-                            this.message.set_text("Invalid session list response");
+                            this.report_refresh_error("Invalid session list response");
                         }
                     }
-                    Err(error) => this.message.set_text(&error),
+                    Err(error) => this.report_refresh_error(&error),
                 }
             },
         );
+    }
+    fn report_refresh_error(&self, error: &str) {
+        // Refresh runs every second; report an ongoing failure only once.
+        let mut previous = self.refresh_error.borrow_mut();
+        if previous.as_deref() != Some(error) {
+            self.toasts.add_toast(adw::Toast::new(error));
+            *previous = Some(error.into());
+        }
     }
     fn populate(&self, sessions: &[Value]) {
         self.updating.set(true);
@@ -417,7 +421,6 @@ impl Shell {
         });
         self.records.replace(records);
         self.updating.set(false);
-        self.message.set_text("");
         self.update_selection();
     }
     fn selected(&self) -> Value {
@@ -486,18 +489,18 @@ impl Shell {
             self.viewer.disconnect();
             self.connected.set(false);
             self.status.set_title(if session.is_null() {
-                "Select a session"
+                "No session selected"
             } else if model::terminal(&session) {
                 "Session stopped"
             } else {
                 "Session unavailable"
             });
             self.viewer.label.set_text(&self.status.title());
-            self.status.set_description(Some(if session.is_null() {
-                "Viewing leaves control with its current owner."
+            self.status.set_description(if session.is_null() {
+                None
             } else {
-                "Inspect session details for diagnostics. Create a new session to continue."
-            }));
+                Some("Inspect session details for diagnostics. Create a new session to continue.")
+            });
             self.stack.set_visible_child_name("status");
         }
     }
