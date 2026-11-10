@@ -1,0 +1,54 @@
+#!/usr/bin/python3
+"""Install a per-user application-menu shortcut for the NCU manager."""
+
+import os
+from pathlib import Path
+import shutil
+
+
+def desktop_string(value):
+    """Escape a string value in a Desktop Entry file."""
+    return (value.replace("\\", "\\\\").replace("\n", "\\n")
+            .replace("\r", "\\r").replace("\t", "\\t"))
+
+
+def exec_argument(value):
+    # Exec has its own quoting layer, in addition to Desktop Entry escaping.
+    value = value.replace("%", "%%")
+    for character in ('\\', '"', '`', '$'):
+        value = value.replace(character, "\\" + character)
+    return desktop_string('"' + value + '"')
+
+
+def main():
+    root = Path(__file__).resolve().parent
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    if not data_home.is_absolute():
+        raise SystemExit("XDG_DATA_HOME must be an absolute path")
+
+    applications = data_home / "applications"
+    icon = data_home / "icons/hicolor/scalable/apps/ncu-manager.svg"
+    applications.mkdir(parents=True, exist_ok=True)
+    icon.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(root / "assets/ncu-manager.svg", icon)
+
+    shortcut = applications / "ncu-manager.desktop"
+    shortcut.write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=NCU Manager\n"
+        "Comment=View and control Nested Computer Use sessions\n"
+        # A fixed executable also avoids desktop loaders checking an unexpanded
+        # %% in the checkout path as though it were part of the executable name.
+        f"Exec=/usr/bin/env {exec_argument(str(root / 'ncu'))} manager\n"
+        f"Icon={desktop_string(str(icon))}\n"
+        "Terminal=false\n"
+        "Categories=Development;\n"
+        "Keywords=NCU;Wayland;Sessions;Desktop;\n",
+        encoding="utf-8",
+    )
+    print(f"Created {shortcut}")
+
+
+if __name__ == "__main__":
+    main()

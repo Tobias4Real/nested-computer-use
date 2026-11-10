@@ -4,11 +4,26 @@ static const char *manager_cli;
 static GtkWidget *session_list, *manager_message, *stop_button, *resize_button;
 static GtkWidget *desktop_width, *desktop_height, *reconnect;
 static GtkWidget *session_details;
+static GtkWidget *stop_toast, *stop_toast_label;
+static guint stop_toast_timeout;
 enum { DETAIL_NAME, DETAIL_STATE, DETAIL_CONTROL, DETAIL_OWNER, DETAIL_TASK,
        DETAIL_WINDOWS, DETAIL_ATTENTION, DETAIL_ERROR, DETAIL_COUNT };
 static GtkWidget *detail_keys[DETAIL_COUNT], *detail_values[DETAIL_COUNT];
 static GHashTable *session_rows;
 static bool refreshing;
+
+static gboolean manager_hide_stop_toast(gpointer data) {
+    gtk_revealer_set_reveal_child(GTK_REVEALER(stop_toast), FALSE);
+    stop_toast_timeout = 0;
+    return G_SOURCE_REMOVE;
+}
+static void manager_show_stop_toast(const char *message) {
+    if (stop_toast_timeout)
+        g_source_remove(stop_toast_timeout);
+    gtk_label_set_text(GTK_LABEL(stop_toast_label), message);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(stop_toast), TRUE);
+    stop_toast_timeout = g_timeout_add(5000, manager_hide_stop_toast, NULL);
+}
 
 static void manager_set_message(const char *message) {
     gtk_label_set_text(GTK_LABEL(manager_message), message);
@@ -184,14 +199,22 @@ static void manager_reply(GObject *source, GAsyncResult *res, gpointer data) {
                            (stderr_text && *stderr_text ? stderr_text : stdout_text ? stdout_text : "Broker request failed"));
     } else if (listing && sessions) {
         GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
+        GString *stopped = g_string_new(NULL);
         size_t count = array_length(sessions);
         for (size_t i = 0; i < count; i++) {
             struct json_object *session = json_object_array_get_idx(sessions, i);
             const char *state = json_string(session, "state");
-            /* Retain terminal records for diagnosis, outside the active list. */
-            if (!strcmp(state, "stopped") || !strcmp(state, "cleaned"))
-                continue;
             const char *id = json_string(session, "session_id");
+            /* Retain terminal records for diagnosis, outside the active list. */
+            if (!strcmp(state, "stopped") || !strcmp(state, "cleaned")) {
+                if (g_hash_table_contains(session_rows, id)) {
+                    const char *actor = json_string(session, "stopped_by");
+                    const char *suffix = !strcmp(actor, "agent") ? " (by agent)" : "";
+                    g_string_append_printf(stopped, "%sSession %s stopped%s",
+                                           stopped->len ? "\n" : "", json_string(session, "name"), suffix);
+                }
+                continue;
+            }
             g_hash_table_add(seen, (gpointer)id);
             GtkWidget *row = g_hash_table_lookup(session_rows, id);
             if (!row) {
@@ -244,6 +267,9 @@ static void manager_reply(GObject *source, GAsyncResult *res, gpointer data) {
             }
         manager_set_message("");
         g_hash_table_unref(seen);
+        if (stopped->len)
+            manager_show_stop_toast(stopped->str);
+        g_string_free(stopped, TRUE);
     } else if (!listing) {
         manager_set_message("Done");
     }
@@ -283,11 +309,9 @@ static gboolean manager_refresh(gpointer data) {
 static void manager_stop(GtkButton *button, gpointer data) {
     if (!selected_id)
         return;
-    struct json_object *q = json_object_new_object(), *args = json_object_new_object();
-    json_object_object_add(q, "op", json_object_new_string("call"));
-    json_object_object_add(q, "name", json_object_new_string("stop_session"));
-    json_object_object_add(args, "session_id", json_object_new_string(selected_id));
-    json_object_object_add(q, "arguments", args);
+    struct json_object *q = json_object_new_object();
+    json_object_object_add(q, "op", json_object_new_string("stop_session"));
+    json_object_object_add(q, "session_id", json_object_new_string(selected_id));
     manager_rpc(q, false);
 }
 static void manager_clear_attention(GtkListBox *list, GtkListBoxRow *row, gpointer data) {
@@ -339,7 +363,10 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
         ".ncu-session-name { font-weight: 600; }"
         ".ncu-session-state { font-size: 0.85em; color: alpha(@theme_fg_color, 0.65); }"
         ".ncu-session-state.attention { color: @warning_color; }"
-        ".ncu-session-state.error { color: @error_color; }");
+        ".ncu-session-state.error { color: @error_color; }"
+        ".ncu-session-toast { background-color: @theme_base_color; color: @theme_fg_color;"
+        " border: 1px solid alpha(currentColor, 0.2); border-radius: 10px; padding: 12px 20px;"
+        " box-shadow: 0 2px 8px alpha(black, 0.2); }");
     gtk_style_context_add_provider_for_display(gtk_widget_get_display(box),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
@@ -362,6 +389,7 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
     gtk_box_append(GTK_BOX(sidebar), scroll);
     gtk_paned_set_start_child(GTK_PANED(pane), sidebar);
     gtk_paned_set_resize_start_child(GTK_PANED(pane), FALSE);
+    gtk_paned_set_shrink_start_child(GTK_PANED(pane), FALSE);
     GtkWidget *desktop = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_box_append(GTK_BOX(desktop), bar);
     gtk_box_append(GTK_BOX(desktop), picture);
@@ -406,7 +434,22 @@ static void manager_build(GtkWidget *box, GtkWidget *bar, const char *cli) {
     gtk_box_append(GTK_BOX(desktop), session_details);
     gtk_paned_set_end_child(GTK_PANED(pane), desktop);
     gtk_widget_set_vexpand(pane, TRUE);
-    gtk_box_append(GTK_BOX(box), pane);
+    GtkWidget *overlay = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), pane);
+    stop_toast = gtk_revealer_new();
+    gtk_revealer_set_transition_type(GTK_REVEALER(stop_toast), GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
+    gtk_widget_set_halign(stop_toast, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(stop_toast, GTK_ALIGN_END);
+    gtk_widget_set_margin_start(stop_toast, 16);
+    gtk_widget_set_margin_end(stop_toast, 16);
+    gtk_widget_set_margin_bottom(stop_toast, 16);
+    stop_toast_label = gtk_label_new("");
+    gtk_label_set_wrap(GTK_LABEL(stop_toast_label), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(stop_toast_label), PANGO_WRAP_WORD_CHAR);
+    gtk_widget_add_css_class(stop_toast_label, "ncu-session-toast");
+    gtk_revealer_set_child(GTK_REVEALER(stop_toast), stop_toast_label);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), stop_toast);
+    gtk_box_append(GTK_BOX(box), overlay);
     GtkWidget *options = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_set_valign(options, GTK_ALIGN_CENTER);
     gtk_widget_set_margin_start(options, 8);

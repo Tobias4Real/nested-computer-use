@@ -1198,7 +1198,8 @@ int main(int argc, char **argv) {
         g_error("Preview requires a Wayland host");
     loop = g_main_loop_new(NULL, FALSE);
     window = gtk_window_new();
-    char *title = g_strdup_printf("Nested Computer Use — %s", manager_mode ? "Sessions" : argv[2]);
+    char *title = manager_mode ? g_strdup("NCU Session Manager")
+                               : g_strdup_printf("Nested Computer Use — %s", argv[2]);
     gtk_window_set_title(GTK_WINDOW(window), title);
     g_free(title);
     gtk_window_set_default_size(GTK_WINDOW(window), 1100, 740);

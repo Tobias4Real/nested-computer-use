@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>NCU Manager</title>
+  <desc>Nested desktop windows with a pointer on a dark blue rounded tile.</desc>
+  <defs>
+    <linearGradient id="tile" x2="0" y2="1">
+      <stop stop-color="#243b60"/>
+      <stop offset="1" stop-color="#101c32"/>
+    </linearGradient>
+    <linearGradient id="screen" x2="1" y2="1">
+      <stop stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#tile)"/>
+  <rect x="37" y="48" width="165" height="121" rx="13" fill="#14243d" stroke="#8ba7cc" stroke-width="7"/>
+  <path d="M40 76h159" stroke="#8ba7cc" stroke-width="6"/>
+  <circle cx="54" cy="62" r="4" fill="#5eead4"/>
+  <circle cx="68" cy="62" r="4" fill="#38bdf8"/>
+  <rect x="78" y="96" width="139" height="105" rx="12" fill="url(#screen)"/>
+  <path d="M81 121h133" stroke="#0f4762" stroke-width="5"/>
+  <circle cx="93" cy="109" r="4" fill="#0f4762"/>
+  <path d="m140 140 7 65 17-19 21 28 15-11-22-28 24-7z" fill="#f8fafc" stroke="#14243d" stroke-width="6" stroke-linejoin="round"/>
+</svg>

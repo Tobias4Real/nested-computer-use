@@ -195,7 +195,7 @@ class Registry:
             self.save()
         return dict(session_id=sid, state="running", manifest=item["manifest"])
 
-    def stop(self, sid):
+    def stop(self, sid, stopped_by=None):
         from ncu import stop_session
         path = self.path(sid)
         with self.lock:
@@ -207,7 +207,8 @@ class Registry:
         # available to stop them; never signal a stale manifest PID.
         stop_session(path, allow_missing=True)
         with self.lock:
-            self.records[sid].update(state="stopped", stopped_at=time.time(), attention=None, viewable=False)
+            self.records[sid].update(state="stopped", stopped_at=time.time(), stopped_by=stopped_by,
+                                     attention=None, viewable=False)
             self.save()
         return self.inspect(sid)
 
@@ -265,7 +266,7 @@ class Registry:
         if name == "get_session":
             return result(self.inspect(sid))
         if name == "stop_session":
-            return result(self.stop(sid))
+            return result(self.stop(sid, stopped_by="agent"))
         if name == "cleanup_session":
             return result(self.cleanup(sid))
         if name == "request_help":
@@ -371,6 +372,8 @@ def serve_broker():
                     r = dict(pid=os.getpid())
                 elif op == "call":
                     r = registry.call(q["name"], q.get("arguments", {}), q.get("expected_epoch"))
+                elif op == "stop_session":
+                    r = result(registry.stop(q["session_id"], stopped_by="user"))
                 elif op == "route":
                     payload = q["payload"]
                     if payload.get("op") not in ("status", "mode", "resize"):

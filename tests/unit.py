@@ -305,6 +305,20 @@ class BackgroundSessions(unittest.TestCase):
                 request.assert_not_called()
             self.assertTrue(all(not r["viewable"] for r in Registry(directory).records.values()))
 
+    def test_stop_attribution_persists_and_retries_preserve_original_actor(self):
+        from broker import Registry
+        with tempfile.TemporaryDirectory() as directory:
+            registry = Registry(directory)
+            for sid in ("agent", "user"):
+                registry.records[sid] = dict(state="running", manifest="/unused/session.json")
+            with patch("ncu.stop_session"):
+                registry.call("stop_session", dict(session_id="agent"))
+                registry.stop("user", stopped_by="user")
+                registry.call("stop_session", dict(session_id="user"))
+            restored = Registry(directory)
+            self.assertEqual(restored.inspect("agent")["stopped_by"], "agent")
+            self.assertEqual(restored.inspect("user")["stopped_by"], "user")
+
     def test_profile_expansion_and_endpoint_protection(self):
         from broker import resolve_profile
         with tempfile.TemporaryDirectory() as directory:

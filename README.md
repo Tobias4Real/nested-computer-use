@@ -84,6 +84,11 @@ open no host window. When you want to watch or intervene, open:
 ./ncu broker-config --notifications on  # Opt in to notify-send attention notices
 ```
 
+To add **NCU Manager** to your desktop's application menu, run `./create-shortcut`.
+It installs a per-user launcher and SVG icon under `$XDG_DATA_HOME` (normally
+`~/.local/share`), using the resolved path of this checkout. Run it again after
+moving the checkout to update the launcher.
+
 The single manager window lists names, owner/task labels, applications, health,
 attention and input ownership. It starts with no selection. Selecting a session
 only observes it; **Take control** explicitly revokes queued/in-flight agent input
@@ -102,6 +107,8 @@ owns it, the manager displays an unavailable-viewer message; close that preview
 and click **Reconnect viewer**. It never steals the preview connection or replaces
 the session. Stopped sessions disappear from the manager list on its next refresh;
 their records and diagnostic files remain available until explicit cleanup.
+The manager briefly shows a toast when a listed session stops, adding “(by agent)”
+for agent stops.
 Failed sessions remain visible for inspection.
 A compositor failure terminates the session applications. Helper or session-bus
 failure retains the failed desktop for manual viewing and inspection; explicit
