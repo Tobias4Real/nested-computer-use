@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from broker import broker_request, process_matches
 from ncu import read_session, request
 
-out = ROOT / ("build/validation/background-sessions-rust" if os.getenv("NCU_VIEWER") == "rust" else "build/validation/background-sessions")
+out = ROOT / "build/validation/background-sessions"
 out.mkdir(parents=True, exist_ok=True)
 report = []
 
@@ -223,8 +223,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         assert request(paths[1], dict(op="status"))["epoch"] == original_epoch
         request(host, dict(op="resize", width=1280, height=900))
         hostcall("get_app_state")
-        rust_viewer = os.getenv("NCU_VIEWER") == "rust"
-        width_x, height_x, resize_x, stop_x = (585, 750, 980, 1180) if rust_viewer else (210, 330, 505, 650)
+        width_x, height_x, resize_x, stop_x = 585, 750, 980, 1180
         for x, text in ((width_x, "960"), (height_x, "640")):
             hostcall("click", x=x, y=865)
             hostcall("press_key", key="ctrl+a")

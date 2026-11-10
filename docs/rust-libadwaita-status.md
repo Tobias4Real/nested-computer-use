@@ -1,126 +1,95 @@
 # Rust/libadwaita implementation status
 
-The phase-2 candidate implements both UI modes in Rust/libadwaita over the
-existing native capture/input core. It is explicitly selected, not the default.
-The full native Rust viewer (phase 3) and default cutover are **not implemented**.
-The optional agent helper and Python migrations remain out of scope.
+The manager and standalone viewer now use Rust/libadwaita, including capture,
+buffer ownership and manual input. The production executable is
+`build/ncu-preview`. The old C viewer, manager and transitional C core have been
+removed. Python orchestration/AT-SPI and the separate C agent helper remain.
 
 ## Build and dependency decisions
 
-Use the existing `scripts/build.sh` / `scripts/build-client.sh` entry points.
-They generate committed protocols' C bindings, build the C helper/default viewer,
-and build/install the locked Cargo candidate as `build/ncu-preview-rust`.
-Rust 1.85.0 is the pinned/minimum tested compiler. The binding versions are
-`gtk4 0.9.7` (`v4_14`) and `libadwaita 0.7.2` (`v1_4`); features retain GTK 4.14
-and libadwaita 1.4 native floors. Runtime tests used Fedora 45, GTK 4.24.1 and
-libadwaita 1.10.0, not older native-library installations.
+Use `scripts/build.sh` / `scripts/build-client.sh` and locked Cargo resolution.
+The direct crates remain `gtk4 0.9.7`, `libadwaita 0.7.2`, and `serde_json
+1.0.145`. There are no added crates. GTK re-exports GLib/GIO. Rust 1.85 is pinned;
+GTK 4.14 and libadwaita 1.4 remain the native floors.
 
-There are three direct crates: GTK, libadwaita, serde_json. GTK re-exports
-GLib/GIO. Build glue uses the standard library to invoke the existing native
-compiler, archiver and pkg-config, avoiding another build dependency. Cargo.lock
-pins transitive GTK ecosystem dependencies. No Tokio, Blueprint, new protocol,
-extra broker service, or independent Rust host-Wayland dispatcher is needed.
-
-The feasibility decision is to retain the entire existing native viewer core
-for this candidate, rather than ship an SHM-only rewrite or add unproven GBM,
-xkbcommon and host-pointer bindings. Actual Rust-shell DMA-BUF import, forced
-SHM, texture retirement during switching/disconnect, host keymap forwarding and
-relative-pointer locking are exercised through that boundary. This establishes
-the C-backed shell, not feasibility of a direct Rust capture/input port.
+`protocols.py` generates low-level Rust requests, listeners and owned event
+records from the committed protocol XML and system Wayland XML. This small
+build-time Python generator adds no Python package dependencies. The build
+compiles only wayland-scanner's C interface metadata, not a C viewer core.
+Native GBM, xkbcommon and GDK Wayland integration use reviewed direct ABI calls.
+No extra async runtime, host Wayland dispatcher or service is introduced.
 
 ## Ownership and module boundaries
 
-- `shell.rs`: non-unique AdwApplication/AdwApplicationWindow, toolbar/header,
-  OverlaySplitView with narrow-width breakpoint, ToastOverlay, StatusPage,
-  session list/details and explicit control/stop/resize/reconnect actions.
-  GtkBuilder XML is compiled into the binary from `resources/window.ui`.
-- `model.rs`: terminal-state eligibility and session/selection generations.
-  Reconnect advances the generation too; a stale manifest read or operation
-  completion cannot update another selection or reconnect an earlier viewer.
-- `broker.rs`: cancellable asynchronous GIO subprocess calls to
-  `ncu _manager-rpc`. Closing the shell cancels and terminates pending children;
-  each call also has a 15-second deadline. List refreshes cannot overlap.
-- `native.rs`: uniquely owned, non-Send/non-Sync opaque C handle. Only GTK's
-  thread calls it. Widget getters add GObject references; connect copies C
-  strings. No Rust callback or Rust reference is passed into C, and no unchecked
-  Send/Sync implementation is used.
-- `src/viewer-core.{c,h}`: one instance per process, sharing the existing
-  `preview.c` capture/input implementation. It owns the private session display,
-  its sources, controllers and authorized host protocol objects. It borrows
-  GDK's host display and never dispatches, roundtrips or disconnects it. GDK
-  handles the host registry events asynchronously. Destroy removes callbacks
-  before releasing state. Renderer-held textures retain their original C buffer
-  owners across teardown; the original forced-interleaving test remains active.
+- `shell.rs`: manager/standalone UI, responsive sidebar and controls, status
+  pages, explicit actions and session details. At widths below 600 pixels the
+  controls stack vertically; that breakpoint also collapses the sidebar.
+- `model.rs`: selection generations, stale-reply suppression and lifecycle
+  eligibility. Terminal sessions cannot reconnect with stale viewability.
+- `broker.rs`: cancellable asynchronous CLI RPCs, bounded deadlines and teardown.
+- `viewer/mod.rs`: GTK-thread-owned connection, cancellable GIO Unix socket
+  setup, two asynchronous setup barriers, three-second deadline, registry,
+  frame-clock/damage-driven capture, GPU fallback and diagnostics.
+- `viewer/input.rs`: manual ownership/arming/epoch handling, borrowed GTK host
+  keymap, repeat suppression, modifiers/buttons/scrolling, letterbox/scale
+  mapping, relative motion, pointer locking and cursor restoration.
+- `viewer/render.rs`: three-slot GBM/SHM pool, DMA-BUF negotiation/import, SHM
+  mapping/format/orientation and allocation retirement. Allocations retain their
+  GBM device and file descriptors until the renderer releases their textures.
+- `viewer/ownership.rs`: immutable renderer release tickets containing only an
+  `Arc<AtomicBool>`. The release callback publishes availability and drops its
+  own Arc; it never reads a mutable slot or frees a native object. Disconnect
+  destroys session protocol objects first, then retires backing allocations on
+  a GTK-thread GLib source until renderer leases finish. New connections get
+  separate leases. There are no unchecked `Send`/`Sync` implementations.
+- `viewer/ffi.rs`: native ABI declarations and protocol helpers. Generated
+  callbacks append copied events to stable per-connection queues; mutable core
+  state is processed after dispatch. No Rust core reference crosses a callback.
 
-The inherited manager lock is untouched by the UI exec. NON_UNIQUE application
-registration permits independent standalone previews. The window's Wayland
-application ID remains `ncu-preview`; the desktop launcher still invokes `ncu`.
-There is no automatic candidate fallback or D-Bus single-instance routing.
+GDK owns the borrowed host connection, surface, pointer and keyboard map. The
+viewer never dispatches, roundtrips or disconnects that connection. Only the
+owned private session display gets a GLib fd source. All native resource cleanup
+runs on GTK's thread, including allocations retained after viewer teardown.
 
-## Preserved contract checklist
+## Preserved contracts and cutover
 
-- Launch: `--manager NCU` or `PREVIEW_SOCKET SESSION_ID RENDER_NODE` followed by
-  any of `--minimized`, `--fullscreen`, `--shm`. Invalid arguments exit 2;
-  connection/setup failure exits 1. Disconnect after successful setup closes
-  a standalone preview normally. Manager failures remain in the window.
-- `NCU_VIEWER=c|rust` explicitly selects the implementation in both Python
-  launch paths. Default is `c`; unknown values fail. A missing candidate binary
-  fails at exec, with no retry against the C viewer.
-- `NCU_PREVIEW_STATS` remains optional. Fields retain their meaning:
-  `session_id`, `frames`, `allocations`, `transport`, `width`, `height`, `mode`,
-  `armed`, monotonic `time`, picture rectangle `view`, `pointer_phase`,
-  `nested_locked`, `lock_changes`, and `lock_position`. Hidden status pages keep
-  diagnostic reporting alive without scheduling capture.
-- Preview manifests still use `preview_socket`, `runtime`, `id`, `render_node`.
-  The manager validates the endpoint's parent runtime; the standalone launcher
-  retains the existing manifest and supervisor status checks. Neither path
-  defaults to the host endpoint or creates a replacement session.
-- CLI manager RPC JSON remains unchanged: list_sessions envelope, stop_session,
-  attention_clear, and route/resize. Errors remain visible. Selection generations
-  suppress stale operation messages; current registry records gate connection.
-- Viewing/help never transfer ownership. F12, explicit takeover/return, input
-  arming/epochs, focus cleanup, and switching away leaving a desktop manual
-  remain implemented in the shared core. Only the picture forwards normal
-  input; sidebar and toolbar clicks do not.
-- A three-second asynchronous setup deadline, one-preview contention handling,
-  three-slot pool, damage/frame-clock capture, GPU-to-SHM fallback and pixel
-  mapping remain in the production core. Window resize and desktop resize stay
-  separate. Stopped/cleaned records cannot reconnect even with stale viewability;
-  failed but viewable desktops retain their diagnostic/manual-view behavior.
-- Closing a UI leaves sessions and launched applications alive. Protocol XML,
-  compositor patch copies and versions.json are unchanged.
+Manager RPC JSON, manifests, preview socket authorization and protocol XML are
+unchanged. Opening/selecting/help remain observational. Takeover/return/F12,
+input cleanup and epochs, independent agent/manual connections, bounded capture,
+GPU-to-SHM fallback and statistics retain their existing semantics.
 
-## Validation and remaining gates
+The executable keeps `--manager NCU` and
+`PREVIEW_SOCKET SESSION_ID RENDER_NODE [--minimized] [--fullscreen] [--shm]`.
+Invalid arguments exit 2; startup failure prints its diagnostic and exits 1.
+An unavailable selection replaces any previous ownership label. Independent
+standalone instances, the manager lock and window app_id `ncu-preview` remain.
+Closing either UI leaves sessions and applications alive.
 
-See `VALIDATION.md` for commands, results and environment limitations. The
-original baseline failed because the manager integration clicked an old row
-position and later tried to select a terminal row removed from the active list.
-Tests now target the actual layouts and stop a fresh selected desktop for the
-focus-loss regression. C and Rust artifacts have separate directories.
+The default and explicit `NCU_VIEWER=rust` both use `build/ncu-preview`.
+`NCU_VIEWER=c` is rejected because its implementation was removed. There is no
+implicit fallback. Rollback requires deliberately rebuilding an earlier Git
+revision and restarting affected viewers/sessions.
 
-`tests/viewer_resources.py` runs the same active/idle/minimized workload on both
-implementations and both buffer transports, recording FPS, process CPU, RSS and
-allocations. Its hardware-independent checks require bounded allocations and
-no continuing frame stream while idle/minimized. These short samples do not
-establish statistically significant performance equivalence. Before cutover,
-repeat on the supported host/Toolbox hardware and agree numerical tolerances;
-a suggested starting budget is at most 10% sustained FPS loss and no unbounded
-RSS/buffer growth. This budget has not been agreed as a release requirement.
+## Validation scope
 
-Still required before the preferred endpoint/default cutover:
+Rust production tests replace the former C-source-inclusion lifecycle/race tests.
+They cover terminal eligibility, stale generations, coordinate mapping,
+release after disconnect/replacement, a forced pause inside the real production
+release destructor after publication, and one million renderer releases.
+`tests/viewer_interop.py` runs an otherwise ignored Rust integration test against
+disposable sessions. It imports real DMA-BUF and SHM textures, retains them
+across disconnect, downloads their pixels, reconnects while old storage is still
+retained, and checks eventual retirement of their GBM device.
 
-1. Port connection, capture, buffer ownership and input state to Rust in bounded
-   steps, proving direct native-library/thread ownership instead of adding
-   unchecked cross-thread wrappers. Keep a narrow host shim if justified.
-2. Replace C-source-inclusion tests only when the corresponding production code
-   moves, preserving the forced release race and terminal-eligibility cases.
-3. Validate light/dark/high-contrast, keyboard/accessibility and narrow layouts
-   on supported desktop configurations, GTK 4.14/libadwaita 1.4 runtime floors,
-   and the actual Toolbox-build/host-runtime arrangement.
-4. Complete performance acceptance and all release checks with no unreported
-   optional application skips. Deliberately switch executable paths only then;
-   remove superseded C UI and glue after parity.
+The normal validation entry point includes those direct interoperability checks
+and the existing manager, preview, input, failure, isolation and application
+integration suites. See `VALIDATION.md` for the final run and its limitations.
 
-For rollback now, close the candidate and launch with `NCU_VIEWER=c`. If runtime
-code changed, start fresh test sessions. Never silently recover a failed viewer
-by changing session or implementation.
+Additional container/Toolbox and accessibility qualification, and comparative
+performance acceptance, were explicitly dropped at the user's request. No new
+accessibility or container tests are added to the release path, and performance
+thresholds do not gate cutover. The implementation still retains bounded buffers
+and damage/frame-clock scheduling. Light/dark/high-contrast and narrow layouts
+were exercised during development; minimum-version compilation was verified
+against GTK 4.14.5/libadwaita 1.4.7. A complete minimum-version runtime suite was
+not completed before the additional compatibility testing was stopped.

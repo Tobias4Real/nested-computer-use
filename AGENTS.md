@@ -26,18 +26,20 @@ UID and filesystem.
   committed XML build inputs, including the private NCU control protocol.
 - `src/semantic.py` is a separate AT-SPI worker on the private session bus;
   accessibility support depends on what each application exposes.
-- `src/preview.py` launches the GTK viewer in `src/preview.c`. The viewer has its
-  own authorized Wayland connection for capture and manual input, independent
-  of agent RPC serialization. It uses DMA-BUF with shared-memory fallback.
-  `src/manager.inc.c` embeds that viewer in a single session-manager window.
-  Retired viewer contexts retain their buffers until GTK releases the textures.
-- `rust/ncu-viewer` is the explicitly selected (`NCU_VIEWER=rust`) libadwaita
-  manager/standalone candidate; C remains the default. `shell.rs` owns GTK UI,
-  `model.rs` selection generations and eligibility, `broker.rs` cancellable GIO
-  CLI RPCs, and `native.rs` the GTK-thread-only opaque C handle. Static layouts
-  are embedded from GtkBuilder XML. `src/viewer-core.{c,h}` exposes the retained
-  capture/input implementation in-process; it does not dispatch GDK's borrowed
-  host display. Keep renderer-owned retired buffers alive across core teardown.
+- `src/preview.py` launches the Rust/libadwaita viewer in `rust/ncu-viewer` as
+  `build/ncu-preview`, also used for the session manager. `shell.rs` owns GTK UI,
+  `model.rs` selection generations and eligibility, and `broker.rs` cancellable
+  GIO CLI RPCs. GtkBuilder layouts are embedded from XML. Python and the C agent
+  helper remain separate.
+- `viewer/mod.rs` owns the private Wayland connection, setup and capture;
+  `viewer/input.rs` owns manual input and host relative-pointer/lock state;
+  `viewer/render.rs` owns GBM/SHM allocations and GDK texture import;
+  `viewer/ownership.rs` handles renderer release tickets. Native objects remain
+  on GTK's thread. Renderer callbacks only release an atomic ticket, and retired
+  allocations remain alive on GTK's thread until textures release them.
+  `viewer/ffi.rs` and generated Rust protocol calls bind native ABIs directly.
+  Generated C protocol metadata remains; no authored C viewer core remains.
+  Never dispatch, roundtrip or disconnect GDK's borrowed host display.
 
 ## Invariants to preserve
 
@@ -68,8 +70,9 @@ UID and filesystem.
 - Cargo builds use `rust/Cargo.lock` with `--locked`; the toolchain is pinned in
   `rust-toolchain.toml` (minimum Rust 1.85). Keep direct dependencies minimal.
   GTK >= 4.14 and libadwaita >= 1.4 are the UI floors. Run Cargo fmt, Clippy
-  and tests; `validate.sh` includes these and exercises the selected UI. Run
-  it with both `NCU_VIEWER=c` and `NCU_VIEWER=rust` before any default cutover.
+  and tests; `validate.sh` includes these, the Rust production ownership/race tests, direct
+  DMA-BUF/SHM interoperability tests and the production Rust UI. `NCU_VIEWER=rust`
+  is accepted for compatibility; C selection is no longer supported.
 - Quick checks: `/usr/bin/python3 tests/unit.py`. Full integration validation:
   `./scripts/validate.sh` after building; it requires graphics and application
   dependencies. Tests use isolated sessions, never real host input; artifacts

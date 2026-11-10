@@ -6,8 +6,9 @@ stopped-session notification, and desktop-launcher changes.
 
 Implementation progress, current boundaries and outstanding release gates are
 recorded in [rust-libadwaita-status.md](rust-libadwaita-status.md). The original
-proposal below remains the scope/reference; the candidate is not a native-port
-or default-cutover claim.
+proposal below remains the historical scope/reference. The native Rust viewer
+and default cutover are now implemented; see the status document for evidence
+and explicitly excluded release checks.
 
 ## Recommendation and scope
 

@@ -27,35 +27,32 @@ For another distribution, install equivalent development packages from the
 Fedora script before building. Python uses the
 system interpreter so PyGObject and pyatspi are available without pip.
 
-The client build also produces `build/ncu-preview-rust`, the Rust/libadwaita
-migration candidate. It requires Rust/Cargo >= 1.85, GTK >= 4.14 and libadwaita
->= 1.4. `rust-toolchain.toml` pins the development toolchain; distro Rust/Cargo
-can also build the locked workspace. Only GTK, libadwaita and serde_json are
-direct Rust dependencies; GLib/GIO use GTK's re-exports. Cargo downloads the
-locked transitive dependencies on the first build. No Tokio, Blueprint, extra
-broker transport, or Rust Wayland/GBM binding is introduced at this stage.
-
-Select the candidate explicitly for either UI mode:
+The client build produces `build/ncu-preview`, the Rust/libadwaita manager and
+standalone viewer. GTK >= 4.14, libadwaita >= 1.4 and Rust >= 1.85 are required.
+Cargo uses the committed lockfile and pinned toolchain. The only direct crates
+are GTK, libadwaita and serde_json; GLib/GIO come through GTK's re-exports.
 
 ```bash
-NCU_VIEWER=rust ./ncu manager
-NCU_VIEWER=rust ./ncu preview --session /absolute/path/session.json
-NCU_VIEWER=rust ./scripts/validate.sh
+./ncu manager
+./ncu preview --session /absolute/path/session.json
+./scripts/validate.sh
 ```
 
-The default remains `NCU_VIEWER=c`. An invalid selector or failed candidate
-exits with an error; it never falls back. Both modes retain the manager lock,
-launch arguments, independent preview connection and `NCU_PREVIEW_STATS`.
-Closing either UI leaves its sessions running. Roll back by selecting `c` and
-restarting the affected viewer, not by recovering automatically at runtime.
+Rust is the default and sole viewer. `NCU_VIEWER=rust` remains accepted;
+`NCU_VIEWER=c` and unknown values fail explicitly. There is no runtime fallback.
+The manager lock, independent preview connection, launch flags and
+`NCU_PREVIEW_STATS` retain their existing contracts. Closing the UI leaves its
+sessions and applications running.
 
 The Rust shell owns the manager model, asynchronous CLI RPCs, adaptive sidebar,
-status pages and toasts. Its compiled GtkBuilder layout lives under
-`rust/ncu-viewer/resources/`. The transitional `src/viewer-core.{c,h}` interface
-retains the tested capture, input and texture-retirement code in `src/preview.c`
-in the same process. Python orchestration and the C agent helper are retained.
-See [migration status and contracts](docs/rust-libadwaita-status.md) for the
-remaining native-port and cutover gates.
+status pages and toasts. Its GtkBuilder layout is embedded from
+`rust/ncu-viewer/resources/`. The Rust viewer owns Wayland connection/setup,
+DMA-BUF/SHM capture, native buffer retirement and manual input, including host
+pointer locking. GDK owns the host display; the viewer never dispatches or
+disconnects it. Generated C protocol metadata remains, but the old C viewer,
+manager and transitional core interface have been removed. Python orchestration
+and the separate C agent helper remain. See [implementation boundaries and
+validation](docs/rust-libadwaita-status.md).
 
 Compilation can run entirely inside a Fedora Toolbox container with this checkout
 mounted there. Run the dependency installer and build script inside the container;

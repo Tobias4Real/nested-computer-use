@@ -8,6 +8,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 /usr/bin/python3 tests/unit.py
 /usr/bin/python3 tests/manager_lifecycle.py
 /usr/bin/python3 tests/texture_release.py
+/usr/bin/python3 tests/viewer_interop.py
 /usr/bin/python3 tests/background_sessions.py
 /usr/bin/python3 tests/input_events.py
 /usr/bin/python3 tests/window_menu.py

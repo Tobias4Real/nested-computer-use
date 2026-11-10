@@ -17,11 +17,10 @@ PROTECTED_APP_ENV = {
 
 
 def preview_binary():
-    """Explicit migration selector; a failed candidate never falls back."""
-    implementation = os.environ.get("NCU_VIEWER", "c")
-    if implementation not in ("c", "rust"):
-        raise ValueError("NCU_VIEWER must be c or rust")
-    return ROOT / "build" / ("ncu-preview-rust" if implementation == "rust" else "ncu-preview")
+    """The Rust viewer is the production UI; never recover by changing clients."""
+    if os.environ.get("NCU_VIEWER", "rust") != "rust":
+        raise ValueError("NCU_VIEWER must be rust; the superseded C viewer was removed")
+    return ROOT / "build/ncu-preview"
 
 
 def read_session(path):

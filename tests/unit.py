@@ -14,10 +14,11 @@ class Isolation(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(preview_binary(), ROOT / "build/ncu-preview")
         with patch.dict(os.environ, NCU_VIEWER="rust"):
-            self.assertEqual(preview_binary(), ROOT / "build/ncu-preview-rust")
-        with patch.dict(os.environ, NCU_VIEWER="typo"):
-            with self.assertRaisesRegex(ValueError, "NCU_VIEWER"):
-                preview_binary()
+            self.assertEqual(preview_binary(), ROOT / "build/ncu-preview")
+        for implementation in ("c", "typo"):
+            with self.subTest(implementation=implementation), patch.dict(os.environ, NCU_VIEWER=implementation):
+                with self.assertRaisesRegex(ValueError, "NCU_VIEWER"):
+                    preview_binary()
 
     def test_input_length_boundaries(self):
         for name, field, limit in (

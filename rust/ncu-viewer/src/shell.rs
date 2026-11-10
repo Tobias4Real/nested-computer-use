@@ -1,7 +1,7 @@
 use crate::{
     broker::Broker,
     model::{self, Selection},
-    native::Viewer,
+    viewer::Viewer,
     Mode, Options,
 };
 use adw::prelude::*;
@@ -52,6 +52,8 @@ impl Shell {
                 Mode::Manager(_) => "NCU Session Manager".into(),
                 Mode::Preview { id, .. } => format!("Nested Computer Use — {id}"),
             })
+            .width_request(360)
+            .height_request(360)
             .default_width(1100)
             .default_height(740)
             .build();
@@ -59,6 +61,7 @@ impl Shell {
         window.set_content(Some(&toasts));
         let split: adw::OverlaySplitView = builder.object("split").unwrap();
         let sidebar_toggle: gtk::ToggleButton = builder.object("sidebar_toggle").unwrap();
+        sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Show sessions")]);
         split
             .bind_property("show-sidebar", &sidebar_toggle, "active")
             .bidirectional()
@@ -81,6 +84,20 @@ impl Shell {
         }
         let viewer = Viewer::new(&window, options.shm)?;
         let controls: gtk::Box = builder.object("controls").unwrap();
+        let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            600.0,
+            adw::LengthUnit::Sp,
+        ));
+        compact.add_setter(
+            &controls,
+            "orientation",
+            Some(&gtk::Orientation::Vertical.to_value()),
+        );
+        if manager {
+            compact.add_setter(&split, "collapsed", Some(&true.to_value()));
+        }
+        window.add_breakpoint(compact);
         viewer.label.set_hexpand(true);
         viewer.label.set_wrap(true);
         controls.append(&viewer.label);

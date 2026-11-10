@@ -8,7 +8,7 @@ from mcp_client import ROOT, Client
 sys.path.insert(0, str(ROOT / 'src'))
 from ncu import read_session, request
 
-out = ROOT / ('build/validation/preview-rust' if os.getenv('NCU_VIEWER') == 'rust' else 'build/validation/preview')
+out = ROOT / 'build/validation/preview'
 out.mkdir(parents=True, exist_ok=True)
 sessions = []
 viewer = None

@@ -1,7 +1,7 @@
 mod broker;
 mod model;
-mod native;
 mod shell;
+mod viewer;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -25,7 +25,7 @@ pub struct Options {
 }
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
-        let usage = "Usage: ncu-preview-rust --manager NCU | PREVIEW_SOCKET SESSION_ID RENDER_NODE [--shm] [--fullscreen] [--minimized]";
+        let usage = "Usage: ncu-preview --manager NCU | PREVIEW_SOCKET SESSION_ID RENDER_NODE [--shm] [--fullscreen] [--minimized]";
         let (mode, flags) = if args.len() == 2 && args[0] == "--manager" {
             (Mode::Manager(args[1].clone()), &args[2..])
         } else if args.len() >= 3 && !args[0].starts_with("--") {

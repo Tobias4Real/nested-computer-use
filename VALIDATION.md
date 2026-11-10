@@ -1,3 +1,56 @@
+# Native Rust viewer cutover — 2026-11-10
+
+The production `build/ncu-preview` now implements the manager, standalone UI,
+Wayland connection/setup, DMA-BUF/SHM capture and manual input in Rust. The C
+viewer/manager, transitional core and C-source-inclusion tests were removed.
+The C agent helper and Python backend were retained. No direct or transitive
+Cargo dependencies were added; the existing three direct crates remain.
+
+Validation environment: Fedora 45, GTK 4.24.1, libadwaita 1.10.0, pinned Rust
+1.85.0, and `/dev/dri/renderD128`. Tests use disposable sessions and nested
+headless hosts; no test input targets the real host desktop.
+
+- `scripts/build-client.sh`: passed; the installed production binary links
+  directly to Wayland, GBM, xkbcommon, GTK/libadwaita and their native dependencies.
+- Cargo fmt and Clippy with warnings denied: passed. Seven normal Rust tests
+  cover launch parsing, lifecycle eligibility, selection generations, coordinate
+  mapping and buffer ownership. The ownership tests force an interleaving inside
+  the production release destructor and exercise one million renderer releases.
+- `tests/viewer_interop.py`: passed with both real DMA-BUF and SHM textures.
+  Retained textures remain downloadable after disconnect/reconnect, old releases
+  cannot free replacement buffers, and retired GBM devices eventually release.
+  This runs the eighth Rust test, intentionally ignored in displayless Cargo
+  unit-test runs and explicitly executed by `scripts/validate.sh`.
+- Python unit tests: all 20 passed, including the default Rust executable and
+  explicit rejection of removed/unknown viewer selectors.
+- Final default-selector `scripts/validate.sh`: passed end to end, with no
+  reported optional-application skips. This includes the direct native lifetime
+  test, manager, scale-1/2 input, startup diagnostics, GPU/SHM preview, Blender
+  pointer restoration, Helium/text delivery, cancellation/EOF, isolation and
+  helper/compositor/frontend failure cleanup.
+  Log: `build/rust-native-cutover-validation.log`.
+
+The preview regression caught an ordering issue during development: polling
+host relative-motion callbacks could forward a following GTK button event first.
+The viewer now drains copied host events before forwarding GTK input. The full
+standalone regression passed afterward, including Blender orbit/pan/zoom,
+repeated clicks at the restored position and continuous subsequent movement.
+The manager suite also passed with direct Rust capture/input: switching,
+contention, timeout/Stop responsiveness, terminal selection/focus changes,
+failed-session diagnostics and session survival after UI close.
+
+Light/dark/high-contrast and 480-pixel layouts were exercised during development.
+Compact-layout issues were corrected by applying sidebar collapse at the compact
+breakpoint and giving the window an explicit minimum size.
+Minimum-library compilation passed with GTK 4.14.5/libadwaita 1.4.7. Additional
+container/Toolbox and accessibility qualification was stopped at the user's
+request; full minimum-version runtime qualification is not claimed. Comparative
+performance tests and acceptance thresholds were also explicitly dropped.
+These extra checks are not part of the final release path.
+
+The older candidate records below describe the earlier C-backed milestone and
+its baseline; their references to C as default are historical.
+
 # Rust/libadwaita candidate validation — 2026-11-10
 
 Review fixes: unviewable selections replace the native status label with the

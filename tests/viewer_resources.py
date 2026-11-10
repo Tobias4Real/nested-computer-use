@@ -1,4 +1,4 @@
-"""Sample both viewer implementations on identical disposable desktops.
+"""Sample the Rust viewer on disposable desktops.
 
 No host input, optional Python packages, or statistical performance claims.
 The minimized/idle bounds catch runaway capture independently of CPU hardware.
@@ -53,7 +53,7 @@ try:
     host, child = start(), start()
     fixture = request(child, dict(op="launch", command=["/usr/bin/python3", str(ROOT / "tests/preview_fixture.py")]))["pid"]
     wait(lambda: request(child, dict(op="status"))["windows"], "fixture")
-    for implementation in ("c", "rust"):
+    for implementation in ("rust",):
         for shm in (False, True):
             name = implementation + ("-shm" if shm else "-gpu")
             stats_path = out / (name + ".json")
