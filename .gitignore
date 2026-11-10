@@ -10,3 +10,5 @@ venv/
 !.env.sample
 /session.json
 /config/codex.local.toml
+
+/rust/target/

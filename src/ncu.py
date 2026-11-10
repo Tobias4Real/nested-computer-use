@@ -16,6 +16,14 @@ PROTECTED_APP_ENV = {
 }
 
 
+def preview_binary():
+    """Explicit migration selector; a failed candidate never falls back."""
+    implementation = os.environ.get("NCU_VIEWER", "c")
+    if implementation not in ("c", "rust"):
+        raise ValueError("NCU_VIEWER must be c or rust")
+    return ROOT / "build" / ("ncu-preview-rust" if implementation == "rust" else "ncu-preview")
+
+
 def read_session(path):
     p = Path(path).resolve()
     m = json.loads(p.read_text())
@@ -636,7 +644,8 @@ def main():
                 print("NCU session manager is already open", file=sys.stderr)
                 return
             os.set_inheritable(manager_lock.fileno(), True)
-            os.execv(str(ROOT / "build/ncu-preview"), [str(ROOT / "build/ncu-preview"), "--manager", str(ROOT / "ncu")])
+            binary = preview_binary()
+            os.execv(str(binary), [str(binary), "--manager", str(ROOT / "ncu")])
         else:
             r = broker_request(dict(op="call", name="list_sessions" if a.cmd == "sessions" else a.name,
                                     arguments={} if a.cmd == "sessions" else json.loads(a.args)))

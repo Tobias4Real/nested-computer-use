@@ -1172,6 +1172,7 @@ static bool viewer_connect(const char *endpoint, const char *id, const char *nod
     viewer_failed("Viewer unavailable. Close any standalone preview, then select Reconnect viewer.");
     return false;
 }
+#ifndef NCU_VIEWER_CORE
 #include "manager.inc.c"
 int main(int argc, char **argv) {
     manager_mode = argc == 3 && !strcmp(argv[1], "--manager");
@@ -1272,3 +1273,5 @@ int main(int argc, char **argv) {
     viewer_unref(v);
     return viewer_exit_status;
 }
+
+#endif /* NCU_VIEWER_CORE */

@@ -1,0 +1,3 @@
+[workspace]
+members = ["ncu-viewer"]
+resolver = "2"

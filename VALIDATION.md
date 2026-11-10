@@ -1,3 +1,81 @@
+# Rust/libadwaita candidate validation — 2026-11-10
+
+Review fixes: unviewable selections replace the native status label with the
+current lifecycle title, and asynchronous standalone failures print their reason
+to stderr before closing. The Fedora installer includes the separate rustfmt
+and clippy packages. Cargo formatting, Clippy with warnings denied, all three
+Rust unit tests, the client build, and installer shell syntax checks passed.
+`tests/preview_startup.py` passed with both `NCU_VIEWER=c` and `NCU_VIEWER=rust`:
+a paused compositor produces exit 1 and a timeout diagnostic on stderr. This
+regression is included in `scripts/validate.sh`.
+
+The Rust shell is the plan's C-backed intermediate implementation, selected by
+`NCU_VIEWER=rust`. The default remains C; this record does not establish native
+Rust capture/input parity, native runtime-floor testing or a production cutover.
+Architecture, contracts and remaining gates are in
+[docs/rust-libadwaita-status.md](docs/rust-libadwaita-status.md).
+
+Environment: Fedora 45 container, `/dev/dri/renderD128`, GTK 4.24.1,
+libadwaita 1.10.0. UI input used disposable nested headless test hosts only.
+Rust 1.85.0 is pinned and `cargo +1.85.0 check --locked --manifest-path
+rust/Cargo.toml` passed. The candidate was also built/checked with Rust 1.95.0.
+
+- `./scripts/build.sh`: passed, including pinned/patched labwc and both UI
+  implementations. `ldd build/ncu-preview-rust` reported no missing libraries.
+- Cargo formatting, Clippy with warnings denied, and all three Rust unit tests:
+  passed. Tests cover launch parsing, terminal eligibility, and stale replies
+  after selecting away and back to the same session.
+- `/usr/bin/python3 tests/unit.py`: all 20 passed.
+- C lifecycle predicate and forced texture-release interleaving/one million
+  unoptimized slot reuses: passed, still testing the shared production core.
+- `NCU_VIEWER=rust ./scripts/validate.sh`: passed end to end, with no reported
+  skips. This includes broker/manager, input events at scales 1/2, menus,
+  preview, Helium and GTK/Blender text, accessibility, Unicode, cancellation/EOF,
+  privilege filtering, isolation and helper/compositor/frontend failure tests.
+  Log: `build/rust-validation.log`.
+- `NCU_VIEWER=c ./scripts/validate.sh`: also passed end to end with no reported
+  skips after the shared test corrections. Log: `build/rust-c-validation.log`.
+- Candidate standalone preview: DMA-BUF and forced SHM, color/orientation,
+  resize/scale, control changes, focus loss, Blender orbit/pan/zoom and repeated
+  pointer-lock restoration all passed. No more than three allocations per
+  output generation. Artifacts: `build/validation/preview-rust/`.
+- Candidate manager: observational opening/selection, inherited lock, attention,
+  standalone contention, switching during setup, three-second setup timeout,
+  Stop while a compositor is paused, explicit desktop resizing, failed/viewable
+  diagnostics, agent-stopped focus loss and session survival after UI close all
+  passed. Artifacts: `build/validation/background-sessions-rust/`.
+- `/usr/bin/python3 tests/viewer_resources.py`: passed for both implementations,
+  DMA-BUF/SHM, active/idle/minimized. Each retained three allocations; no sampled
+  RSS growth occurred. Idle/minimized sample frame rates were zero. The short
+  active samples were about 59 FPS for DMA-BUF and 46–48 FPS for SHM. Rust used
+  about 5.5 MiB more RSS in this workload. CPU samples and full measurements are
+  in `build/validation/viewer-resources/results.json`; these single short runs
+  are diagnostics, not a statistically supported performance acceptance gate.
+
+Baseline findings: the original 19 Python tests and client build passed. The
+original full suite stopped at the manager's stale second-row click coordinate.
+After fixing layout targets and replacing a click on a removed terminal row with
+an actual selected-session stop regression, manager integration passed for both
+C and Rust. The initial standalone baseline reached resize/scale checks, then
+failed at Blender startup because Blender was absent; Blender was subsequently
+installed and its checks passed in the full candidate suite. These were recorded
+before interpreting candidate results. Baseline logs:
+`build/rust-baseline-validation.log`, `build/rust-baseline-preview.log`, and
+`build/rust-baseline-manager-corrected.log`.
+
+A first candidate run overlapped the old preview test's shared statistics path
+and was discarded. C/Rust preview and manager artifact directories are now
+separate; the final successful runs use those separate paths.
+
+Remaining validation: visual/accessibility review across light, dark and high
+contrast, narrow-width keyboard navigation, GTK 4.14/libadwaita 1.4 runtimes,
+the actual Toolbox-build/host-runtime arrangement, repeated performance sampling
+and agreed cutover tolerances. None is inferred from passing on newer libraries
+inside a container. Python orchestration, agent helper and protocols were not
+migrated.
+
+---
+
 # Validation record — 2026-10-24
 
 ## Failed-session stop clears reconnect eligibility

@@ -27,6 +27,36 @@ For another distribution, install equivalent development packages from the
 Fedora script before building. Python uses the
 system interpreter so PyGObject and pyatspi are available without pip.
 
+The client build also produces `build/ncu-preview-rust`, the Rust/libadwaita
+migration candidate. It requires Rust/Cargo >= 1.85, GTK >= 4.14 and libadwaita
+>= 1.4. `rust-toolchain.toml` pins the development toolchain; distro Rust/Cargo
+can also build the locked workspace. Only GTK, libadwaita and serde_json are
+direct Rust dependencies; GLib/GIO use GTK's re-exports. Cargo downloads the
+locked transitive dependencies on the first build. No Tokio, Blueprint, extra
+broker transport, or Rust Wayland/GBM binding is introduced at this stage.
+
+Select the candidate explicitly for either UI mode:
+
+```bash
+NCU_VIEWER=rust ./ncu manager
+NCU_VIEWER=rust ./ncu preview --session /absolute/path/session.json
+NCU_VIEWER=rust ./scripts/validate.sh
+```
+
+The default remains `NCU_VIEWER=c`. An invalid selector or failed candidate
+exits with an error; it never falls back. Both modes retain the manager lock,
+launch arguments, independent preview connection and `NCU_PREVIEW_STATS`.
+Closing either UI leaves its sessions running. Roll back by selecting `c` and
+restarting the affected viewer, not by recovering automatically at runtime.
+
+The Rust shell owns the manager model, asynchronous CLI RPCs, adaptive sidebar,
+status pages and toasts. Its compiled GtkBuilder layout lives under
+`rust/ncu-viewer/resources/`. The transitional `src/viewer-core.{c,h}` interface
+retains the tested capture, input and texture-retirement code in `src/preview.c`
+in the same process. Python orchestration and the C agent helper are retained.
+See [migration status and contracts](docs/rust-libadwaita-status.md) for the
+remaining native-port and cutover gates.
+
 Compilation can run entirely inside a Fedora Toolbox container with this checkout
 mounted there. Run the dependency installer and build script inside the container;
 wlroots and libsfdo development packages and host overlays are unnecessary.

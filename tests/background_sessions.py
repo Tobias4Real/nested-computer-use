@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from broker import broker_request, process_matches
 from ncu import read_session, request
 
-out = ROOT / "build/validation/background-sessions"
+out = ROOT / ("build/validation/background-sessions-rust" if os.getenv("NCU_VIEWER") == "rust" else "build/validation/background-sessions")
 out.mkdir(parents=True, exist_ok=True)
 report = []
 
@@ -176,6 +176,9 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
             return json.loads(stats_file.read_text())
         wait(lambda: stats_file.exists(), "manager stats")
         assert not stats()["session_id"], stats()
+        second_manager = subprocess.run([str(ROOT / "ncu"), "manager"], env=env,
+                                        capture_output=True, text=True, timeout=5)
+        assert "already open" in second_manager.stderr, second_manager
         def hostcall(name, **args):
             return good(hc.call(name, dict(app=manager_id, **args)))
         good(hc.call("get_app_state", dict(app=manager_id), image=out / "manager.png"))
@@ -200,7 +203,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         standalone_log.close()
         wait(lambda: standalone_stats.exists(), "standalone observer")
         hostcall("get_app_state")
-        hostcall("click", x=70, y=220)
+        hostcall("click", x=70, y=150)
         wait(lambda: not stats()["session_id"], "already-open viewer rejection")
         assert manager.poll() is None
         standalone.terminate()
@@ -208,7 +211,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         standalone = None
         hostcall("click", x=70, y=95)
         wait(lambda: stats()["session_id"] == sid1, "reconnect first session")
-        hostcall("click", x=70, y=220)
+        hostcall("click", x=70, y=150)
         wait(lambda: stats()["session_id"] == sid2 and stats()["frames"] >= 1, "second session view")
         assert request(paths[0], dict(op="status"))["mode"] == "manual"
         assert request(paths[1], dict(op="status"))["mode"] == "agent"
@@ -220,11 +223,13 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         assert request(paths[1], dict(op="status"))["epoch"] == original_epoch
         request(host, dict(op="resize", width=1280, height=900))
         hostcall("get_app_state")
-        for x, text in ((345, "960"), (465, "640")):
+        rust_viewer = os.getenv("NCU_VIEWER") == "rust"
+        width_x, height_x, resize_x, stop_x = (585, 750, 980, 1180) if rust_viewer else (210, 330, 505, 650)
+        for x, text in ((width_x, "960"), (height_x, "640")):
             hostcall("click", x=x, y=865)
             hostcall("press_key", key="ctrl+a")
             hostcall("type_text", text=text)
-        hostcall("click", x=640, y=865)
+        hostcall("click", x=resize_x, y=865)
         wait(lambda: request(paths[1], dict(op="status"))["outputs"][0]["width"] == 960, "explicit desktop size")
         assert request(paths[1], dict(op="status"))["epoch"] != original_epoch
         passed("Manager resizing scales the viewer; an explicit desktop-size change invalidates observations")
@@ -237,8 +242,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         paths.append(third_path)
         time.sleep(1.2)  # Allow the manager's next asynchronous registry refresh.
         def select_third():
-            hostcall("click", x=70, y=220)
-            hostcall("press_key", key="Down")
+            hostcall("click", x=70, y=200)
         compositor = read_session(third_path)["compositor_pid"]
         os.kill(compositor, signal.SIGSTOP)
         try:
@@ -256,7 +260,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
             wait(lambda: not stats()["session_id"], "bounded viewer setup timeout", timeout=4)
             # The stop handler and session sidebar must work while the selected
             # compositor is still paused, including after connection timeout.
-            hostcall("click", x=780, y=865)
+            hostcall("click", x=stop_x, y=865)
             hostcall("click", x=70, y=95)
             wait(lambda: stats()["session_id"] == sid1 and stats()["frames"] >= 1, "switch after stop request", timeout=1.5)
         finally:
@@ -265,7 +269,17 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         passed("Paused compositor setup times out; switching sessions and requesting Stop remain responsive")
         # Focus loss used to replace the stopped-state message with fabricated
         # agent ownership and 0x0 dimensions from the empty viewer context.
+        # Terminal rows are intentionally removed from the active list. Stop a
+        # fresh selected desktop rather than trying to click a removed row.
+        focus_sid = call("create_session", name="Stop and focus", request_id="stop-focus")["session_id"]
+        sessions.append(focus_sid)
+        focus_path = Path(call("get_session", session_id=focus_sid)["manifest"])
+        paths.append(focus_path)
+        time.sleep(1.2)
         select_third()
+        wait(lambda: stats()["session_id"] == focus_sid and stats()["frames"] >= 1, "desktop before agent stop")
+        call("stop_session", session_id=focus_sid)
+        wait(lambda: not stats()["session_id"], "selected desktop stopped by agent")
         request(host, dict(op="launch", command=["/usr/bin/python3", str(ROOT / "tests/gtk_fixture.py"), "manager-focus-test"]))
         wait(lambda: any(w["app_id"] == "manager-focus-test" for w in request(host, dict(op="status"))["windows"]), "manager focus loss")
         good(hc.call("get_app_state", dict(app=manager_id), image=out / "stopped-after-focus-change.png"))

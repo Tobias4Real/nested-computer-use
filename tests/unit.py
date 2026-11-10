@@ -5,11 +5,20 @@ from unittest.mock import patch, MagicMock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 from schemas import BY_NAME, validate
-from ncu import read_session, request, MAX_REQUEST_BYTES, TOOL_CALL_TIMEOUT_SEC
+from ncu import read_session, request, preview_binary, MAX_REQUEST_BYTES, TOOL_CALL_TIMEOUT_SEC
 from bridge import Bridge, TEXT_KEYCODES
 
 
 class Isolation(unittest.TestCase):
+    def test_explicit_viewer_selection(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(preview_binary(), ROOT / "build/ncu-preview")
+        with patch.dict(os.environ, NCU_VIEWER="rust"):
+            self.assertEqual(preview_binary(), ROOT / "build/ncu-preview-rust")
+        with patch.dict(os.environ, NCU_VIEWER="typo"):
+            with self.assertRaisesRegex(ValueError, "NCU_VIEWER"):
+                preview_binary()
+
     def test_input_length_boundaries(self):
         for name, field, limit in (
             ("type_text", "text", 128000),

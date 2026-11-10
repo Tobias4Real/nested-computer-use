@@ -1,8 +1,13 @@
 # Rust and libadwaita migration plan
 
-Proposed 2026-11-10. Planning only; no runtime changes or new dependencies have
-been installed. Based on the current working tree, including its existing UI,
+Original proposal, 2026-11-10; at proposal time no runtime changes or new
+dependencies had been installed. Based on that working tree, including its UI,
 stopped-session notification, and desktop-launcher changes.
+
+Implementation progress, current boundaries and outstanding release gates are
+recorded in [rust-libadwaita-status.md](rust-libadwaita-status.md). The original
+proposal below remains the scope/reference; the candidate is not a native-port
+or default-cutover claim.
 
 ## Recommendation and scope
 

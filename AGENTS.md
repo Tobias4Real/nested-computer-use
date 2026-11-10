@@ -31,6 +31,13 @@ UID and filesystem.
   of agent RPC serialization. It uses DMA-BUF with shared-memory fallback.
   `src/manager.inc.c` embeds that viewer in a single session-manager window.
   Retired viewer contexts retain their buffers until GTK releases the textures.
+- `rust/ncu-viewer` is the explicitly selected (`NCU_VIEWER=rust`) libadwaita
+  manager/standalone candidate; C remains the default. `shell.rs` owns GTK UI,
+  `model.rs` selection generations and eligibility, `broker.rs` cancellable GIO
+  CLI RPCs, and `native.rs` the GTK-thread-only opaque C handle. Static layouts
+  are embedded from GtkBuilder XML. `src/viewer-core.{c,h}` exposes the retained
+  capture/input implementation in-process; it does not dispatch GDK's borrowed
+  host display. Keep renderer-owned retired buffers alive across core teardown.
 
 ## Invariants to preserve
 
@@ -53,11 +60,16 @@ UID and filesystem.
 - `README.md` documents setup and operation. Use system `/usr/bin/python3` for
   distro-provided GI/AT-SPI bindings; dependencies are listed in
   `scripts/install-deps-fedora.sh`.
-- `./scripts/build.sh` builds pinned, patched labwc and both C clients.
+- `./scripts/build.sh` builds pinned, patched labwc, C clients and the Rust candidate.
   `./scripts/build-client.sh` rebuilds only clients and generated protocols.
   `vendor/` and `build/` are ignored working/generated directories: persist
   compositor changes in the patch. Keep protocol XML, its patch copy, and
   hashes in `versions.json` consistent when changing the control protocol.
+- Cargo builds use `rust/Cargo.lock` with `--locked`; the toolchain is pinned in
+  `rust-toolchain.toml` (minimum Rust 1.85). Keep direct dependencies minimal.
+  GTK >= 4.14 and libadwaita >= 1.4 are the UI floors. Run Cargo fmt, Clippy
+  and tests; `validate.sh` includes these and exercises the selected UI. Run
+  it with both `NCU_VIEWER=c` and `NCU_VIEWER=rust` before any default cutover.
 - Quick checks: `/usr/bin/python3 tests/unit.py`. Full integration validation:
   `./scripts/validate.sh` after building; it requires graphics and application
   dependencies. Tests use isolated sessions, never real host input; artifacts
