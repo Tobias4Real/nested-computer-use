@@ -28,7 +28,7 @@ pub struct Shell {
     details: gtk::Expander,
     details_text: gtk::Label,
     stop: gtk::Button,
-    reconnect: gtk::Button,
+    retry_connection: gtk::Button,
     resize: gtk::Button,
     width: gtk::SpinButton,
     height: gtk::SpinButton,
@@ -116,7 +116,12 @@ impl Shell {
         stop.set_tooltip_text(Some(
             "Terminates this desktop and all its launched applications",
         ));
-        let reconnect = gtk::Button::with_label("Reconnect viewer");
+        let retry_connection = gtk::Button::with_label("Retry connection");
+        retry_connection.set_halign(gtk::Align::Center);
+        retry_connection.add_css_class("pill");
+        retry_connection.add_css_class("suggested-action");
+        retry_connection.set_visible(false);
+        status.set_child(Some(&retry_connection));
         let resize = gtk::Button::with_label("Set desktop size");
         resize.set_tooltip_text(Some(
             "Changes desktop resolution and invalidates observations; independent of window size",
@@ -129,8 +134,7 @@ impl Shell {
         height.update_property(&[gtk::accessible::Property::Label("Desktop height")]);
         let flow: gtk::FlowBox = builder.object("options").unwrap();
         for widget in [
-            reconnect.upcast_ref::<gtk::Widget>(),
-            width.upcast_ref(),
+            width.upcast_ref::<gtk::Widget>(),
             height.upcast_ref(),
             resize.upcast_ref(),
             stop.upcast_ref(),
@@ -156,7 +160,7 @@ impl Shell {
             details: builder.object("details").unwrap(),
             details_text: builder.object("details_text").unwrap(),
             stop,
-            reconnect,
+            retry_connection,
             resize,
             width,
             height,
@@ -211,7 +215,7 @@ impl Shell {
             }
         });
         let weak = Rc::downgrade(&this);
-        this.reconnect.connect_clicked(move |_| {
+        this.retry_connection.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.connect_selected();
             }
@@ -259,10 +263,16 @@ impl Shell {
                 if this.connected.get() {
                     if ready {
                         this.ever_ready.set(true);
+                        this.retry_connection.set_visible(false);
+                        this.viewer.label.set_visible(true);
                         // Keep picture mapped during initial capture (its frame
                         // clock schedules capture); reveal it as soon as ready.
                         this.stack.set_visible_child_name("desktop");
                     } else if this.viewer.label.text() != "Connecting…" {
+                        this.viewer.label.set_visible(false);
+                        this.retry_connection.set_visible(
+                            this.broker.is_some() && model::viewable(&this.selected()),
+                        );
                         this.status.set_title("Viewer unavailable");
                         this.status.set_description(Some(&this.viewer.label.text()));
                         this.stack.set_visible_child_name("status");
@@ -436,7 +446,8 @@ impl Shell {
         let running = model::text(&session, "state") == "running";
         self.stop
             .set_sensitive(running || model::text(&session, "state") == "failed");
-        self.reconnect.set_sensitive(model::viewable(&session));
+        self.retry_connection
+            .set_sensitive(model::viewable(&session));
         for widget in [
             self.resize.upcast_ref::<gtk::Widget>(),
             self.width.upcast_ref(),
@@ -445,7 +456,7 @@ impl Shell {
             widget.set_sensitive(running);
         }
         self.details.set_visible(!session.is_null());
-        self.viewer.label.set_visible(!session.is_null());
+        self.viewer.label.set_visible(self.viewer.ready());
         let mut lines = Vec::new();
         for (key, label) in [
             ("name", "Name"),
@@ -486,6 +497,7 @@ impl Shell {
         }
         self.details_text.set_text(&lines.join("\n"));
         if !model::viewable(&session) {
+            self.retry_connection.set_visible(false);
             self.viewer.disconnect();
             self.connected.set(false);
             self.status.set_title(if session.is_null() {
@@ -505,6 +517,8 @@ impl Shell {
         }
     }
     fn connect_selected(self: &Rc<Self>) {
+        self.retry_connection.set_visible(false);
+        self.viewer.label.set_visible(false);
         if let Some(cancel) = self.manifest_cancel.borrow_mut().take() {
             cancel.cancel();
         }
@@ -515,7 +529,7 @@ impl Shell {
             return;
         }
         let id = model::text(&session, "session_id").to_string();
-        // Reconnect also advances the generation, invalidating an older read
+        // Retrying also advances the generation, invalidating an older read
         // of the same manifest. Selection alone is insufficient for retries.
         self.selection.borrow_mut().select(Some(id.clone()));
         let ticket = self.selection.borrow().ticket();
@@ -561,6 +575,7 @@ impl Shell {
                     Err(error) => {
                         this.status.set_title("Viewer unavailable");
                         this.status.set_description(Some(&error));
+                        this.retry_connection.set_visible(true);
                     }
                 }
             },

@@ -131,7 +131,7 @@ Viewer connection setup is asynchronous and times out after three seconds;
 session switching and Stop remain available while a desktop is unresponsive.
 Each session supports one preview connection. If a standalone preview already
 owns it, the manager displays an unavailable-viewer message; close that preview
-and click **Reconnect viewer**. It never steals the preview connection or replaces
+and click **Retry connection** beneath the error. It never steals the preview connection or replaces
 the session. Stopped sessions disappear from the manager list on its next refresh;
 their records and diagnostic files remain available until explicit cleanup.
 The manager briefly shows a toast when a listed session stops, adding “(by agent)”

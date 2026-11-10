@@ -206,9 +206,12 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         hostcall("click", x=70, y=150)
         wait(lambda: not stats()["session_id"], "already-open viewer rejection")
         assert manager.poll() is None
+        good(hc.call("get_app_state", dict(app=manager_id), image=out / "viewer-unavailable.png"))
         standalone.terminate()
         standalone.wait(timeout=5)
         standalone = None
+        hostcall("click", x=800, y=573)  # Retry beneath the centered viewer error.
+        wait(lambda: stats()["session_id"] == sid2 and stats()["frames"] >= 1, "retry viewer connection")
         hostcall("click", x=70, y=95)
         wait(lambda: stats()["session_id"] == sid1, "reconnect first session")
         hostcall("click", x=70, y=150)

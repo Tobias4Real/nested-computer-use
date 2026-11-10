@@ -428,7 +428,7 @@ impl Viewer {
         let client = gio::SocketClient::new();
         client.connect_async(&gio::UnixSocketAddress::new(std::path::Path::new(endpoint)), Some(&cancel), move |result| {
             let Some(core)=weak.upgrade() else { return; }; let mut c=core.borrow_mut(); if generation!=c.generation || c.stopped { return; }
-            match result { Ok(connection)=>unsafe { let fd=dup(connection.socket().as_raw_fd()); if fd<0 { c.fail("Cannot duplicate session preview socket"); return; } c.remote=wl_display_connect_to_fd(fd); if c.remote.is_null() { c.fail("Cannot connect to session preview socket"); return; } c.install_source(); c.registry=wl_display_get_registry(c.remote); wl_registry_listen(c.registry,&c.events); c.setup_barrier(); }, Err(error)=>c.fail(&format!("Viewer unavailable: {error}. Close any standalone preview, then select Reconnect viewer.")) }
+            match result { Ok(connection)=>unsafe { let fd=dup(connection.socket().as_raw_fd()); if fd<0 { c.fail("Cannot duplicate session preview socket"); return; } c.remote=wl_display_connect_to_fd(fd); if c.remote.is_null() { c.fail("Cannot connect to session preview socket"); return; } c.install_source(); c.registry=wl_display_get_registry(c.remote); wl_registry_listen(c.registry,&c.events); c.setup_barrier(); }, Err(error)=>c.fail(&format!("Viewer unavailable: {error}. If another preview is open, close it before retrying.")) }
         });
         Ok(())
     }
@@ -494,7 +494,7 @@ impl Core {
             && !self.stopped
             && glib::monotonic_time() > self.deadline
         {
-            self.fail("Viewer connection timed out. Select Reconnect viewer to retry.");
+            self.fail("The connection timed out. Try connecting again.");
         }
         if self.restore_deadline > 0 && glib::monotonic_time() > self.restore_deadline {
             self.release_control();
