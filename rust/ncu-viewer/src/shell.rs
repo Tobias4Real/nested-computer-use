@@ -16,6 +16,7 @@ use std::{
 
 pub struct Shell {
     window: adw::ApplicationWindow,
+    preview_title: Option<String>,
     viewer: Viewer,
     broker: Option<Broker>,
     selection: RefCell<Selection>,
@@ -25,7 +26,8 @@ pub struct Shell {
     stack: gtk::Stack,
     status: adw::StatusPage,
     toasts: adw::ToastOverlay,
-    details: gtk::Expander,
+    info: gtk::Button,
+    details_dialog: adw::Window,
     details_text: gtk::Label,
     session_actions: gtk::Box,
     stop: gtk::Button,
@@ -48,17 +50,18 @@ pub struct Shell {
 impl Shell {
     pub fn new(app: &adw::Application, options: &Options) -> Result<Rc<Self>, String> {
         let builder = gtk::Builder::from_string(include_str!("../resources/window.ui"));
-        let object = |name: &str| builder.object::<gtk::Widget>(name).unwrap();
         let window = adw::ApplicationWindow::builder()
             .application(app)
-            .title(match &options.mode {
-                Mode::Manager(_) => "NCU Session Manager".into(),
-                Mode::Preview { id, .. } => format!("Nested Computer Use — {id}"),
-            })
+            .title("NCU Manager")
             .width_request(360)
             .height_request(360)
             .default_width(1100)
             .default_height(740)
+            .build();
+        let window_title: adw::WindowTitle = builder.object("window_title").unwrap();
+        window
+            .bind_property("title", &window_title, "title")
+            .sync_create()
             .build();
         let toasts: adw::ToastOverlay = builder.object("toasts").unwrap();
         window.set_content(Some(&toasts));
@@ -87,6 +90,7 @@ impl Shell {
         }
         let viewer = Viewer::new(&window, options.shm)?;
         let controls: gtk::Box = builder.object("controls").unwrap();
+        controls.set_visible(false);
         let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
             600.0,
@@ -130,7 +134,22 @@ impl Shell {
         retry_connection.add_css_class("suggested-action");
         retry_connection.set_visible(false);
         status.set_child(Some(&retry_connection));
-        let configure_resolution = gtk::Button::with_label("Configure resolution");
+        let action_button = |text: &str, icon: &str| {
+            let button = gtk::Button::new();
+            button.set_halign(gtk::Align::Start);
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            content.append(&gtk::Label::new(Some(text)));
+            content.append(&gtk::Image::from_icon_name(icon));
+            button.set_child(Some(&content));
+            button.update_property(&[gtk::accessible::Property::Label(text)]);
+            button
+        };
+        let info = action_button("Info", "dialog-information-symbolic");
+        let details = gtk::Builder::from_string(include_str!("../resources/details.ui"));
+        let details_dialog: adw::Window = details.object("details_dialog").unwrap();
+        details_dialog.set_transient_for(Some(&window));
+        details_dialog.set_destroy_with_parent(true);
+        let configure_resolution = action_button("Resolution", "emblem-system-symbolic");
         let resolution = gtk::Builder::from_string(include_str!("../resources/resolution.ui"));
         let resolution_dialog: adw::Window = resolution.object("resolution_dialog").unwrap();
         resolution_dialog.set_transient_for(Some(&window));
@@ -145,33 +164,39 @@ impl Shell {
                 dialog.close();
             }
         });
-        let keys = gtk::EventControllerKey::new();
-        let dialog = resolution_dialog.downgrade();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                if let Some(dialog) = dialog.upgrade() {
-                    dialog.close();
+        for dialog_window in [&resolution_dialog, &details_dialog] {
+            let keys = gtk::EventControllerKey::new();
+            let dialog = dialog_window.downgrade();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape {
+                    if let Some(dialog) = dialog.upgrade() {
+                        dialog.close();
+                    }
+                    return glib::Propagation::Stop;
                 }
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        resolution_dialog.add_controller(keys);
+                glib::Propagation::Proceed
+            });
+            dialog_window.add_controller(keys);
+        }
         width.update_property(&[gtk::accessible::Property::Label("Desktop width")]);
         height.update_property(&[gtk::accessible::Property::Label("Desktop height")]);
         let flow: gtk::FlowBox = builder.object("options").unwrap();
+        flow.insert(&info, -1);
         flow.insert(&configure_resolution, -1);
         flow.set_visible(manager);
         let ownership: gtk::Box = builder.object("ownership").unwrap();
         ownership.set_hexpand(!manager);
         ownership.set_spacing(8);
-        ownership.append(&stop);
         ownership.append(&viewer.control);
+        ownership.append(&stop);
         let session_actions: gtk::Box = builder.object("session_actions").unwrap();
         session_actions.set_visible(!manager);
-        object("details").set_visible(false);
         let this = Rc::new(Self {
             window,
+            preview_title: match &options.mode {
+                Mode::Preview { id, .. } => Some(id.clone()),
+                Mode::Manager(_) => None,
+            },
             viewer,
             broker: match &options.mode {
                 Mode::Manager(cli) => Some(Broker::new(cli.clone())),
@@ -184,8 +209,9 @@ impl Shell {
             stack,
             status,
             toasts,
-            details: builder.object("details").unwrap(),
-            details_text: builder.object("details_text").unwrap(),
+            info,
+            details_dialog,
+            details_text: details.object("details_text").unwrap(),
             session_actions,
             stop,
             retry_connection,
@@ -260,6 +286,12 @@ impl Shell {
             }
         });
         let weak = Rc::downgrade(&this);
+        this.info.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.details_dialog.present();
+            }
+        });
+        let weak = Rc::downgrade(&this);
         this.configure_resolution.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
                 if let Some((width, height)) = this.viewer.desktop_size() {
@@ -327,6 +359,7 @@ impl Shell {
                         }
                     }
                 }
+                this.update_title();
                 glib::ControlFlow::Continue
             },
         )));
@@ -504,7 +537,10 @@ impl Shell {
         if !running {
             self.resolution_dialog.close();
         }
-        self.details.set_visible(!session.is_null());
+        self.info.set_sensitive(!session.is_null());
+        if session.is_null() {
+            self.details_dialog.close();
+        }
         self.viewer.label.set_visible(self.viewer.ready());
         let mut lines = Vec::new();
         for (key, label) in [
@@ -564,8 +600,33 @@ impl Shell {
             });
             self.stack.set_visible_child_name("status");
         }
+        self.update_title();
+    }
+    fn update_title(&self) {
+        let session = self.selected();
+        let name = if session.is_null() {
+            self.preview_title.as_deref().unwrap_or("")
+        } else {
+            let name = model::text(&session, "name");
+            if name.is_empty() {
+                model::text(&session, "session_id")
+            } else {
+                name
+            }
+        };
+        let title = if name.is_empty() {
+            "NCU Manager".to_string()
+        } else if let Some((width, height)) = self.viewer.desktop_size() {
+            format!("NCU Manager - {name} ({width}x{height})")
+        } else {
+            format!("NCU Manager - {name}")
+        };
+        if self.window.title().as_deref() != Some(title.as_str()) {
+            self.window.set_title(Some(&title));
+        }
     }
     fn connect_selected(self: &Rc<Self>) {
+        self.details_dialog.close();
         self.retry_connection.set_visible(false);
         self.viewer.label.set_visible(false);
         self.resolution_dialog.close();

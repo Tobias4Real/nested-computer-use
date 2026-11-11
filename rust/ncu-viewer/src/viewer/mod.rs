@@ -41,6 +41,7 @@ struct Core {
     picture: gtk::Picture,
     label: gtk::Label,
     control_toggle: gtk::ToggleButton,
+    control_icon: gtk::Image,
     events: Box<Events>,
     host_events: Box<Events>,
     host: *mut Proxy,
@@ -170,7 +171,11 @@ impl Viewer {
         gtk::IconTheme::for_display(&gtk::prelude::WidgetExt::display(&window))
             .add_resource_path("/org/ncu/viewer/icons");
         let control_toggle = gtk::ToggleButton::new();
-        control_toggle.set_icon_name("ncu-human-symbolic");
+        let control_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let control_icon = gtk::Image::from_icon_name("ncu-agent-symbolic");
+        control_content.append(&gtk::Label::new(Some("In control")));
+        control_content.append(&control_icon);
+        control_toggle.set_child(Some(&control_content));
         control_toggle.set_tooltip_text(Some("Agent has control · Take control (F12)"));
         control_toggle.update_property(&[gtk::accessible::Property::Label("Take control")]);
         control_toggle.set_sensitive(false);
@@ -181,6 +186,7 @@ impl Viewer {
                 picture: picture.clone(),
                 label: label.clone(),
                 control_toggle: control_toggle.clone(),
+                control_icon: control_icon.clone(),
                 events: Box::default(),
                 host_events: Box::default(),
                 host: null_mut(),
@@ -547,12 +553,11 @@ impl Core {
     fn status(&self) {
         let human = self.mode == 0;
         self.control_toggle.set_active(human);
-        // Show who receives control when clicked, matching the action label.
-        self.control_toggle.set_icon_name(if human {
-            "ncu-agent-symbolic"
-        } else {
+        self.control_icon.set_icon_name(Some(if human {
             "ncu-human-symbolic"
-        });
+        } else {
+            "ncu-agent-symbolic"
+        }));
         let action = if human {
             "Return to agent"
         } else {

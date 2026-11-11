@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk" version="4.14"/>
+  <requires lib="Adw" version="1.4"/>
+  <object class="AdwWindow" id="details_dialog">
+    <property name="title">Session details</property>
+    <property name="modal">true</property>
+    <property name="hide-on-close">true</property>
+    <property name="default-width">480</property>
+    <property name="default-height">360</property>
+    <property name="content"><object class="AdwToolbarView">
+      <child type="top"><object class="AdwHeaderBar"/></child>
+      <property name="content"><object class="GtkScrolledWindow">
+        <property name="hscrollbar-policy">never</property>
+        <property name="child"><object class="GtkLabel" id="details_text">
+          <property name="xalign">0</property><property name="yalign">0</property>
+          <property name="wrap">true</property><property name="wrap-mode">word-char</property>
+          <property name="selectable">true</property>
+          <property name="margin-start">24</property><property name="margin-end">24</property>
+          <property name="margin-top">12</property><property name="margin-bottom">24</property>
+        </object></property>
+      </object></property>
+    </object></property>
+  </object>
+</interface>
