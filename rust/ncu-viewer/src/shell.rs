@@ -119,10 +119,10 @@ impl Shell {
         stack.set_visible_child_name("status");
         let stop = gtk::Button::new();
         let stop_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        stop_content.append(&gtk::Label::new(Some("Stop session")));
+        stop_content.append(&gtk::Label::new(Some("End session")));
         stop_content.append(&gtk::Image::from_icon_name("media-playback-stop-symbolic"));
         stop.set_child(Some(&stop_content));
-        stop.update_property(&[gtk::accessible::Property::Label("Stop session")]);
+        stop.update_property(&[gtk::accessible::Property::Label("End session")]);
         stop.set_visible(manager);
         stop.add_css_class("destructive-action");
         stop.set_tooltip_text(Some(
@@ -334,7 +334,13 @@ impl Shell {
                         this.viewer.label.set_visible(true);
                         // Keep picture mapped during initial capture (its frame
                         // clock schedules capture); reveal it as soon as ready.
-                        this.stack.set_visible_child_name("desktop");
+                        if this.stack.visible_child_name().as_deref() != Some("desktop") {
+                            this.stack.set_visible_child_name("desktop");
+                            // Focus once when the selected desktop becomes usable.
+                            // Human ownership resumes input; agent ownership stays
+                            // observational. Refreshes must not steal focus back.
+                            this.viewer.focus_desktop();
+                        }
                     } else if this.viewer.label.text() != "Connecting…" {
                         this.viewer.label.set_visible(false);
                         this.retry_connection.set_visible(

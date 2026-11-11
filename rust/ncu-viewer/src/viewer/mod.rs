@@ -426,6 +426,10 @@ impl Viewer {
             control: control_toggle.upcast(),
         })
     }
+    pub fn focus_desktop(&self) {
+        self.picture.grab_focus();
+        self.core.borrow_mut().resume_control();
+    }
     pub fn desktop_size(&self) -> Option<(u32, u32)> {
         let core = self.core.borrow();
         (core.ready && core.output_width > 0 && core.output_height > 0)

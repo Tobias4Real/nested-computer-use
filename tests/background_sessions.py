@@ -192,10 +192,10 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         assert stats()["session_id"] == sid1
         assert len(request(host, dict(op="status"))["windows"]) == 1
         passed("Manager opens without selecting; viewing is observational; help marks attention without focus or selection changes")
-        hostcall("click", x=1255, y=875)
+        hostcall("click", x=1060, y=875)
         wait(lambda: stats()["armed"], "take control via icon toggle")
         good(hc.call("get_app_state", dict(app=manager_id), image=out / "human-control.png"))
-        hostcall("click", x=1255, y=875)
+        hostcall("click", x=1060, y=875)
         wait(lambda: stats()["mode"] == 1 and not stats()["armed"], "return via icon toggle")
         hostcall("press_key", key="F12")
         wait(lambda: stats()["armed"], "take control via F12")
@@ -218,12 +218,14 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         hostcall("click", x=800, y=573)  # Retry beneath the centered viewer error.
         wait(lambda: stats()["session_id"] == sid2 and stats()["frames"] >= 1, "retry viewer connection")
         hostcall("click", x=70, y=95)
-        wait(lambda: stats()["session_id"] == sid1, "reconnect first session")
+        wait(lambda: stats()["session_id"] == sid1 and stats()["armed"],
+             "selecting a human-owned session restores desktop focus and input")
         hostcall("click", x=70, y=150)
         wait(lambda: stats()["session_id"] == sid2 and stats()["frames"] >= 1, "second session view")
         assert request(paths[0], dict(op="status"))["mode"] == "manual"
         assert request(paths[1], dict(op="status"))["mode"] == "agent"
-        passed("Viewer switching preserves manual ownership; an already-open standalone preview is handled without closing the manager")
+        assert not stats()["armed"]
+        passed("Session selection restores human input and leaves agent ownership observational; an already-open preview is handled without closing the manager")
         original_epoch = request(paths[1], dict(op="status"))["epoch"]
         request(host, dict(op="resize", width=1100, height=800))
         time.sleep(.4)
@@ -231,8 +233,8 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         assert request(paths[1], dict(op="status"))["epoch"] == original_epoch
         request(host, dict(op="resize", width=1280, height=900))
         hostcall("get_app_state")
-        stop_x = 870
-        hostcall("click", x=500, y=875)
+        stop_x = 1200
+        hostcall("click", x=385, y=875)
         dialog_id = wait(lambda: next((w["window_id"] for w in request(host, dict(op="status"))["windows"]
                                       if w["title"] == "Configure resolution"), None), "resolution dialog")
         def dialogcall(name, allow_closed=False, **args):
@@ -250,7 +252,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         wait(lambda: not any(w["window_id"] == dialog_id for w in request(host, dict(op="status"))["windows"]), "cancel dialog")
         assert request(paths[1], dict(op="status"))["outputs"][0]["width"] == 800
         hostcall("get_app_state")
-        hostcall("click", x=500, y=875)
+        hostcall("click", x=385, y=875)
         dialog_id = wait(lambda: next((w["window_id"] for w in request(host, dict(op="status"))["windows"]
                                       if w["title"] == "Configure resolution"), None), "reopen resolution dialog")
         dialogcall("get_app_state")

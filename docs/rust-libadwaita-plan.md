@@ -91,7 +91,7 @@ or Blueprint requirement for this migration.
 
 Retain explicit Take control and Return to agent actions, clear ownership and
 attention indicators, Reconnect viewer, desktop-size controls, session details,
-and Stop session. Distinguish resizing the window from resizing the actual
+and End session. Distinguish resizing the window from resizing the actual
 desktop. Retain stop attribution and failed-session diagnostics. Remove custom
 CSS for standard borders, selection, and toasts where Adwaita supplies them.
 Verify light, dark, high-contrast, keyboard navigation, and accessible labels.

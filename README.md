@@ -117,14 +117,15 @@ It installs a per-user launcher and SVG icon under `$XDG_DATA_HOME` (normally
 moving the checkout to update the launcher.
 
 The single manager window lists names, owner/task labels, applications, health,
-attention and input ownership. It starts with no selection. Selecting a session
-only observes it; **Take control** explicitly revokes queued/in-flight agent input
+attention and input ownership. It starts with no selection. Selecting an agent-owned
+session only observes it; **Take control** explicitly revokes queued/in-flight agent input
 through the compositor epoch. **Return to agent** explicitly resumes agent input.
 Switching sessions or losing focus releases held manual input and preserves human
-ownership. Input resumes automatically when the desktop view regains focus.
+ownership. Selecting a session focuses its desktop. For human-owned sessions,
+input resumes automatically on selection or when the desktop view regains focus.
 Closing the manager leaves sessions running.
 Resizing the window scales the image. **Set desktop size** changes the actual
-resolution and invalidates observations. **Stop session** terminates applications.
+resolution and invalidates observations. **End session** terminates applications.
 Clicking a session acknowledges its help request and clears its attention status,
 including when that session is already selected.
 
