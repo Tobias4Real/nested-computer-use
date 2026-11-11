@@ -59,6 +59,7 @@ UID and filesystem.
 
 ## Development
 
+- Always run `./scripts/build-client.sh` after completing a user-requested change.
 - `README.md` documents setup and operation. Use system `/usr/bin/python3` for
   distro-provided GI/AT-SPI bindings; dependencies are listed in
   `scripts/install-deps-fedora.sh`.
