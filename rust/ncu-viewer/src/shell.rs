@@ -173,8 +173,8 @@ impl Shell {
         width.update_property(&[gtk::accessible::Property::Label("Desktop width")]);
         height.update_property(&[gtk::accessible::Property::Label("Desktop height")]);
         let actions: gtk::Box = builder.object("options").unwrap();
-        actions.append(&configure_resolution);
         actions.append(&info);
+        actions.append(&configure_resolution);
         actions.set_visible(manager);
         let ownership: gtk::Box = builder.object("ownership").unwrap();
         ownership.set_spacing(8);
@@ -303,6 +303,25 @@ impl Shell {
                 this.resolution_dialog.close();
             }
         });
+        for dialog in [&this.resolution_dialog, &this.details_dialog] {
+            let weak = Rc::downgrade(&this);
+            dialog.connect_unmap(move |_| {
+                let weak = weak.clone();
+                // Let GTK finish hiding the dialog before choosing the parent
+                // window's focus. Activation then resumes human input normally.
+                glib::idle_add_local_once(move || {
+                    if let Some(this) = weak.upgrade() {
+                        if !this.closed.get()
+                            && this.viewer.ready()
+                            && !this.resolution_dialog.is_visible()
+                            && !this.details_dialog.is_visible()
+                        {
+                            this.viewer.focus_desktop();
+                        }
+                    }
+                });
+            });
+        }
         if manager {
             this.update_selection();
             this.refresh();
@@ -518,6 +537,10 @@ impl Shell {
     fn update_selection(&self) {
         let session = self.selected();
         self.session_actions.set_visible(!session.is_null());
+        let active = !session.is_null() && !model::terminal(&session);
+        self.stop.set_visible(active);
+        self.viewer.control.set_visible(active);
+        self.configure_resolution.set_visible(active);
         let running = model::text(&session, "state") == "running";
         self.stop
             .set_sensitive(running || model::text(&session, "state") == "failed");

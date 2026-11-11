@@ -199,6 +199,16 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         wait(lambda: stats()["mode"] == 1 and not stats()["armed"], "return via icon toggle")
         hostcall("press_key", key="F12")
         wait(lambda: stats()["armed"], "take control via F12")
+        for x, title in ((385, "Configure resolution"), (475, "Session details")):
+            hostcall("click", x=x, y=875)
+            dialog_id = wait(lambda: next((w["window_id"] for w in request(host, dict(op="status"))["windows"]
+                                          if w["title"] == title), None), title)
+            wait(lambda: not stats()["armed"], "dialog releases desktop input")
+            good(hc.call("get_app_state", dict(app=dialog_id)))
+            result = hc.call("press_key", dict(app=dialog_id, key="Escape"))
+            assert not result.get("isError") or "Window closed" in result["content"][0]["text"], result
+            wait(lambda: stats()["armed"], "closing dialog restores human input")
+        passed("Closing Resolution and Info restores desktop focus and human input")
         # A standalone observer holds the compositor's one preview slot.
         standalone_stats = out / "standalone-stats.json"
         standalone_stats.unlink(missing_ok=True)
