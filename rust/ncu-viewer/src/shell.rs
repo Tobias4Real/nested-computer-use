@@ -613,11 +613,7 @@ impl Shell {
                 "Session unavailable"
             });
             self.viewer.label.set_text(&self.status.title());
-            self.status.set_description(if session.is_null() {
-                None
-            } else {
-                Some("Inspect session details for diagnostics. Create a new session to continue.")
-            });
+            self.status.set_description(None);
             self.stack.set_visible_child_name("status");
         }
         self.update_title();
