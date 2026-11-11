@@ -141,7 +141,14 @@ try:
     assert request(child,dict(op='status'))['mode']=='manual'
     passed('Focus loss releases held middle button and Shift without resuming the agent')
     hostcall('get_app_state')
-    hostcall('press_key',key='F12') # Manual -> agent; no implicit reacquisition.
+    wait(lambda: stats()['armed'],'manual resumes on refocus')
+    assert request(child,dict(op='status'))['mode']=='manual'
+    click(200,78)
+    hostcall('press_key',key='ctrl+a')
+    hostcall('press_key',key='r')
+    wait(lambda: target()['entry']=='r','input after refocus')
+    passed('Refocusing automatically restores human input without another takeover')
+    hostcall('press_key',key='F12') # Explicitly return to agent.
     wait(lambda: stats()['mode']==1,'agent after focus test')
     for width,height,scale in [(960,640,1),(1280,800,2),(1280,800,1)]:
         request(child,dict(op='resize',width=width,height=height,scale=scale))

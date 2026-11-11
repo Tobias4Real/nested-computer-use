@@ -192,8 +192,13 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         assert stats()["session_id"] == sid1
         assert len(request(host, dict(op="status"))["windows"]) == 1
         passed("Manager opens without selecting; viewing is observational; help marks attention without focus or selection changes")
+        hostcall("click", x=1255, y=875)
+        wait(lambda: stats()["armed"], "take control via icon toggle")
+        good(hc.call("get_app_state", dict(app=manager_id), image=out / "human-control.png"))
+        hostcall("click", x=1255, y=875)
+        wait(lambda: stats()["mode"] == 1 and not stats()["armed"], "return via icon toggle")
         hostcall("press_key", key="F12")
-        wait(lambda: stats()["armed"], "take control")
+        wait(lambda: stats()["armed"], "take control via F12")
         # A standalone observer holds the compositor's one preview slot.
         standalone_stats = out / "standalone-stats.json"
         standalone_stats.unlink(missing_ok=True)
@@ -226,12 +231,37 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         assert request(paths[1], dict(op="status"))["epoch"] == original_epoch
         request(host, dict(op="resize", width=1280, height=900))
         hostcall("get_app_state")
-        width_x, height_x, resize_x, stop_x = 585, 750, 980, 1180
-        for x, text in ((width_x, "960"), (height_x, "640")):
-            hostcall("click", x=x, y=865)
-            hostcall("press_key", key="ctrl+a")
-            hostcall("type_text", text=text)
-        hostcall("click", x=resize_x, y=865)
+        stop_x = 870
+        hostcall("click", x=500, y=875)
+        dialog_id = wait(lambda: next((w["window_id"] for w in request(host, dict(op="status"))["windows"]
+                                      if w["title"] == "Configure resolution"), None), "resolution dialog")
+        def dialogcall(name, allow_closed=False, **args):
+            result = hc.call(name, dict(app=dialog_id, **args))
+            # Dismissing a modal closes its window before the post-action
+            # observation. Verify disappearance/state separately below.
+            if allow_closed and result.get("isError"):
+                assert "Window closed during observation" in str(result), result
+                return result
+            return good(result)
+        good(hc.call("get_app_state", dict(app=dialog_id), image=out / "resolution-dialog.png"))
+        dialogcall("press_key", key="ctrl+a")
+        dialogcall("type_text", text="960")
+        dialogcall("press_key", key="Escape", allow_closed=True)
+        wait(lambda: not any(w["window_id"] == dialog_id for w in request(host, dict(op="status"))["windows"]), "cancel dialog")
+        assert request(paths[1], dict(op="status"))["outputs"][0]["width"] == 800
+        hostcall("get_app_state")
+        hostcall("click", x=500, y=875)
+        dialog_id = wait(lambda: next((w["window_id"] for w in request(host, dict(op="status"))["windows"]
+                                      if w["title"] == "Configure resolution"), None), "reopen resolution dialog")
+        dialogcall("get_app_state")
+        for key, text in ((None, "960"), ("Tab", "640")):
+            if key:
+                dialogcall("press_key", key=key)
+            dialogcall("press_key", key="ctrl+a")
+            dialogcall("type_text", text=text)
+        dialogcall("press_key", key="Tab")  # Cancel
+        dialogcall("press_key", key="Tab")  # Set desktop size
+        dialogcall("press_key", key="space", allow_closed=True)
         wait(lambda: request(paths[1], dict(op="status"))["outputs"][0]["width"] == 960, "explicit desktop size")
         assert request(paths[1], dict(op="status"))["epoch"] != original_epoch
         passed("Manager resizing scales the viewer; an explicit desktop-size change invalidates observations")

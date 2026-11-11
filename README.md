@@ -120,8 +120,9 @@ The single manager window lists names, owner/task labels, applications, health,
 attention and input ownership. It starts with no selection. Selecting a session
 only observes it; **Take control** explicitly revokes queued/in-flight agent input
 through the compositor epoch. **Return to agent** explicitly resumes agent input.
-Switching sessions or losing focus releases held manual input and leaves the
-previous session manual/paused. Closing the manager leaves sessions running.
+Switching sessions or losing focus releases held manual input and preserves human
+ownership. Input resumes automatically when the desktop view regains focus.
+Closing the manager leaves sessions running.
 Resizing the window scales the image. **Set desktop size** changes the actual
 resolution and invalidates observations. **Stop session** terminates applications.
 Clicking a session acknowledges its help request and clears its attention status,
@@ -213,9 +214,10 @@ buffer. There is no frame backlog. Agent observations still use PNG images.
 
 Click **Take control** or press **F12** in the viewer to cancel agent actions and
 use the mouse and keyboard. **Return to agent** / F12 releases manual input and
-resumes agent access. Focus loss releases held input and pauses manual forwarding;
-click Take control again to continue. Application pointer locks are mirrored to
-the host when available, allowing continuous Blender orbit/pan. On unlock, the
+resumes agent access. Focus loss releases held input while preserving human
+ownership; input resumes automatically when you focus or click the desktop view
+again. Application pointer locks are mirrored to the host when available,
+allowing continuous Blender orbit/pan. On unlock, the
 preview restores the host cursor to the application's position and preserves
 relative movement until the pointer leaves the preview, even if the host ignores
 the restoration hint. Clicking or scrolling does not reposition the cursor.

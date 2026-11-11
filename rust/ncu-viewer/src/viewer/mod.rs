@@ -111,7 +111,7 @@ struct Core {
     mode: u32,
     epoch: u32,
     armed: bool,
-    takeover_pending: bool,
+    arm_pending: bool,
     toggle_down: bool,
     keys: [bool; 768],
     buttons: u32,
@@ -173,7 +173,7 @@ impl Viewer {
         let control_toggle = gtk::ToggleButton::new();
         let control_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let control_icon = gtk::Image::from_icon_name("ncu-agent-symbolic");
-        control_content.append(&gtk::Label::new(Some("In control")));
+        control_content.append(&gtk::Label::new(Some("Control")));
         control_content.append(&control_icon);
         control_toggle.set_child(Some(&control_content));
         control_toggle.set_tooltip_text(Some("Agent has control · Take control (F12)"));
@@ -256,7 +256,7 @@ impl Viewer {
                 mode: 1,
                 epoch: 0,
                 armed: false,
-                takeover_pending: false,
+                arm_pending: false,
                 toggle_down: false,
                 keys: [false; 768],
                 buttons: 0,
@@ -325,6 +325,12 @@ impl Viewer {
         window.add_controller(boundaries);
         let focus = gtk::EventControllerFocus::new();
         let weak = Rc::downgrade(&core);
+        focus.connect_enter(move |_| {
+            if let Some(c) = weak.upgrade() {
+                c.borrow_mut().resume_control();
+            }
+        });
+        let weak = Rc::downgrade(&core);
         focus.connect_leave(move |_| {
             if let Some(c) = weak.upgrade() {
                 if let Ok(mut c) = c.try_borrow_mut() {
@@ -343,9 +349,11 @@ impl Viewer {
         picture.add_controller(motion);
         let weak = Rc::downgrade(&core);
         window.connect_is_active_notify(move |w| {
-            if !w.is_active() {
-                if let Some(c) = weak.upgrade() {
-                    if let Ok(mut c) = c.try_borrow_mut() {
+            if let Some(c) = weak.upgrade() {
+                if let Ok(mut c) = c.try_borrow_mut() {
+                    if w.is_active() {
+                        c.resume_control();
+                    } else {
                         c.toggle_down = false;
                         c.release_control();
                     }
@@ -584,12 +592,10 @@ impl Core {
         } else {
             format!(
                 "{} · {} × {} · {}",
-                if self.armed {
+                if self.mode == 0 {
                     "You have control · F12 to return"
-                } else if self.mode != 0 {
-                    "Agent has control"
                 } else {
-                    "Paused · take control to interact"
+                    "Agent has control"
                 },
                 self.shown_width,
                 self.shown_height,
@@ -839,6 +845,7 @@ impl Core {
                     self.seat,
                 );
                 self.ready = true;
+                self.resume_control();
                 self.control_toggle.set_sensitive(true);
                 self.status();
                 self.flush();
@@ -880,10 +887,8 @@ impl Core {
                 self.epoch = epoch;
                 self.armed = false;
                 self.clear_input();
-                if self.takeover_pending && mode == 0 {
-                    ncu_control_v1_arm(self.control, epoch);
-                    self.takeover_pending = false;
-                }
+                self.arm_pending = false;
+                self.resume_control();
                 self.status();
                 self.stats();
                 self.flush();
@@ -891,7 +896,14 @@ impl Core {
             NcuControlV1Armed {
                 epoch, accepted, ..
             } => {
-                self.armed = accepted != 0 && epoch == self.epoch && self.mode == 0;
+                self.armed = accepted != 0
+                    && epoch == self.epoch
+                    && self.mode == 0
+                    && self.arm_pending
+                    && self.input_focused();
+                if epoch == self.epoch {
+                    self.arm_pending = false;
+                }
                 if self.armed {
                     self.send_keymap();
                     self.ensure_relative();

@@ -57,21 +57,39 @@ impl Core {
         self.have_position = false;
     }
     pub(super) fn release_control(&mut self) {
-        self.takeover_pending = false;
+        // A focus loss must also revoke an arm whose reply is still in flight.
         unsafe {
-            if self.armed && !self.control.is_null() {
+            if (self.armed || self.arm_pending) && !self.control.is_null() {
                 ncu_control_v1_disarm(self.control);
             }
         }
         self.armed = false;
+        self.arm_pending = false;
         self.clear_input();
         self.status();
         self.stats();
         self.flush();
     }
+    pub(super) fn input_focused(&self) -> bool {
+        self.window.is_active() && self.picture.has_focus()
+    }
+    pub(super) fn resume_control(&mut self) {
+        if self.ready
+            && !self.stopped
+            && self.mode == 0
+            && !self.armed
+            && !self.arm_pending
+            && self.input_focused()
+        {
+            self.arm_pending = true;
+            unsafe {
+                ncu_control_v1_arm(self.control, self.epoch);
+            }
+            self.flush();
+        }
+    }
     pub(super) fn take_control(&mut self) {
         if self.ready && !self.stopped {
-            self.takeover_pending = true;
             unsafe {
                 ncu_control_v1_set_mode(self.control, 0);
             }
@@ -80,7 +98,7 @@ impl Core {
     }
     pub(super) fn return_control(&mut self) {
         if self.ready && !self.stopped {
-            self.takeover_pending = false;
+            self.release_control();
             unsafe {
                 ncu_control_v1_set_mode(self.control, 1);
             }
