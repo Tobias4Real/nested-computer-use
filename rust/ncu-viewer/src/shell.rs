@@ -134,22 +134,14 @@ impl Shell {
         retry_connection.add_css_class("suggested-action");
         retry_connection.set_visible(false);
         status.set_child(Some(&retry_connection));
-        let action_button = |text: &str, icon: &str| {
-            let button = gtk::Button::new();
-            button.set_halign(gtk::Align::Start);
-            let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            content.append(&gtk::Label::new(Some(text)));
-            content.append(&gtk::Image::from_icon_name(icon));
-            button.set_child(Some(&content));
-            button.update_property(&[gtk::accessible::Property::Label(text)]);
-            button
-        };
-        let info = action_button("Info", "dialog-information-symbolic");
+        let info = gtk::Button::with_label("Info");
+        info.set_halign(gtk::Align::Start);
         let details = gtk::Builder::from_string(include_str!("../resources/details.ui"));
         let details_dialog: adw::Window = details.object("details_dialog").unwrap();
         details_dialog.set_transient_for(Some(&window));
         details_dialog.set_destroy_with_parent(true);
-        let configure_resolution = action_button("Resolution", "emblem-system-symbolic");
+        let configure_resolution = gtk::Button::with_label("Resolution");
+        configure_resolution.set_halign(gtk::Align::Start);
         let resolution = gtk::Builder::from_string(include_str!("../resources/resolution.ui"));
         let resolution_dialog: adw::Window = resolution.object("resolution_dialog").unwrap();
         resolution_dialog.set_transient_for(Some(&window));
@@ -180,12 +172,11 @@ impl Shell {
         }
         width.update_property(&[gtk::accessible::Property::Label("Desktop width")]);
         height.update_property(&[gtk::accessible::Property::Label("Desktop height")]);
-        let flow: gtk::FlowBox = builder.object("options").unwrap();
-        flow.insert(&info, -1);
-        flow.insert(&configure_resolution, -1);
-        flow.set_visible(manager);
+        let actions: gtk::Box = builder.object("options").unwrap();
+        actions.append(&configure_resolution);
+        actions.append(&info);
+        actions.set_visible(manager);
         let ownership: gtk::Box = builder.object("ownership").unwrap();
-        ownership.set_hexpand(!manager);
         ownership.set_spacing(8);
         ownership.append(&viewer.control);
         ownership.append(&stop);

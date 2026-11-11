@@ -24,9 +24,9 @@
             <property name="content"><object class="GtkBox"><property name="orientation">vertical</property>
               <child><object class="GtkBox" id="controls"><property name="spacing">8</property><property name="margin-start">8</property><property name="margin-end">8</property><property name="margin-top">4</property><property name="margin-bottom">4</property></object></child>
               <child><object class="GtkStack" id="desktop"><property name="vexpand">true</property><property name="hexpand">true</property></object></child>
-              <child><object class="GtkBox" id="session_actions"><property name="spacing">8</property><property name="margin-end">8</property><property name="margin-bottom">8</property>
-              <child><object class="GtkFlowBox" id="options"><property name="halign">start</property><property name="selection-mode">none</property><property name="column-spacing">8</property><property name="row-spacing">8</property><property name="margin-start">8</property><property name="margin-end">8</property><property name="max-children-per-line">3</property></object></child>
-              <child><object class="GtkBox" id="ownership"><property name="hexpand">true</property><property name="halign">end</property><property name="valign">end</property></object></child>
+              <child><object class="GtkBox" id="session_actions"><property name="spacing">8</property><property name="margin-top">8</property><property name="margin-end">8</property><property name="margin-bottom">8</property>
+              <child><object class="GtkBox" id="options"><property name="halign">start</property><property name="valign">center</property><property name="spacing">8</property><property name="margin-start">8</property></object></child>
+              <child><object class="GtkBox" id="ownership"><property name="hexpand">true</property><property name="halign">end</property><property name="valign">center</property></object></child>
               </object></child>
             </object></property>
           </object>
