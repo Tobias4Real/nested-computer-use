@@ -27,8 +27,11 @@ pub struct Shell {
     toasts: adw::ToastOverlay,
     details: gtk::Expander,
     details_text: gtk::Label,
+    session_actions: gtk::Box,
     stop: gtk::Button,
     retry_connection: gtk::Button,
+    configure_resolution: gtk::Button,
+    resolution_dialog: adw::Window,
     resize: gtk::Button,
     width: gtk::SpinButton,
     height: gtk::SpinButton,
@@ -101,8 +104,7 @@ impl Shell {
         viewer.label.set_hexpand(true);
         viewer.label.set_wrap(true);
         controls.append(&viewer.label);
-        controls.append(&viewer.take);
-        controls.append(&viewer.resume);
+
         let stack: gtk::Stack = builder.object("desktop").unwrap();
         stack.add_named(&viewer.picture, Some("desktop"));
         let status = adw::StatusPage::builder()
@@ -111,7 +113,13 @@ impl Shell {
             .build();
         stack.add_named(&status, Some("status"));
         stack.set_visible_child_name("status");
-        let stop = gtk::Button::with_label("Stop session");
+        let stop = gtk::Button::new();
+        let stop_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        stop_content.append(&gtk::Label::new(Some("Stop session")));
+        stop_content.append(&gtk::Image::from_icon_name("media-playback-stop-symbolic"));
+        stop.set_child(Some(&stop_content));
+        stop.update_property(&[gtk::accessible::Property::Label("Stop session")]);
+        stop.set_visible(manager);
         stop.add_css_class("destructive-action");
         stop.set_tooltip_text(Some(
             "Terminates this desktop and all its launched applications",
@@ -122,26 +130,45 @@ impl Shell {
         retry_connection.add_css_class("suggested-action");
         retry_connection.set_visible(false);
         status.set_child(Some(&retry_connection));
-        let resize = gtk::Button::with_label("Set desktop size");
-        resize.set_tooltip_text(Some(
-            "Changes desktop resolution and invalidates observations; independent of window size",
-        ));
-        let width = gtk::SpinButton::with_range(320.0, 7680.0, 16.0);
-        let height = gtk::SpinButton::with_range(240.0, 4320.0, 16.0);
-        width.set_value(1280.0);
-        height.set_value(800.0);
+        let configure_resolution = gtk::Button::with_label("Configure resolution");
+        let resolution = gtk::Builder::from_string(include_str!("../resources/resolution.ui"));
+        let resolution_dialog: adw::Window = resolution.object("resolution_dialog").unwrap();
+        resolution_dialog.set_transient_for(Some(&window));
+        resolution_dialog.set_destroy_with_parent(true);
+        let resize: gtk::Button = resolution.object("resize").unwrap();
+        let width: gtk::SpinButton = resolution.object("width").unwrap();
+        let height: gtk::SpinButton = resolution.object("height").unwrap();
+        let cancel: gtk::Button = resolution.object("cancel").unwrap();
+        let dialog = resolution_dialog.downgrade();
+        cancel.connect_clicked(move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+        });
+        let keys = gtk::EventControllerKey::new();
+        let dialog = resolution_dialog.downgrade();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                if let Some(dialog) = dialog.upgrade() {
+                    dialog.close();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        resolution_dialog.add_controller(keys);
         width.update_property(&[gtk::accessible::Property::Label("Desktop width")]);
         height.update_property(&[gtk::accessible::Property::Label("Desktop height")]);
         let flow: gtk::FlowBox = builder.object("options").unwrap();
-        for widget in [
-            width.upcast_ref::<gtk::Widget>(),
-            height.upcast_ref(),
-            resize.upcast_ref(),
-            stop.upcast_ref(),
-        ] {
-            flow.insert(widget, -1);
-        }
+        flow.insert(&configure_resolution, -1);
         flow.set_visible(manager);
+        let ownership: gtk::Box = builder.object("ownership").unwrap();
+        ownership.set_hexpand(!manager);
+        ownership.set_spacing(8);
+        ownership.append(&stop);
+        ownership.append(&viewer.control);
+        let session_actions: gtk::Box = builder.object("session_actions").unwrap();
+        session_actions.set_visible(!manager);
         object("details").set_visible(false);
         let this = Rc::new(Self {
             window,
@@ -159,8 +186,11 @@ impl Shell {
             toasts,
             details: builder.object("details").unwrap(),
             details_text: builder.object("details_text").unwrap(),
+            session_actions,
             stop,
             retry_connection,
+            configure_resolution,
+            resolution_dialog,
             resize,
             width,
             height,
@@ -230,10 +260,24 @@ impl Shell {
             }
         });
         let weak = Rc::downgrade(&this);
+        this.configure_resolution.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                if let Some((width, height)) = this.viewer.desktop_size() {
+                    this.width.set_value(width as f64);
+                    this.height.set_value(height as f64);
+                }
+                this.resolution_dialog.present();
+                this.width.grab_focus();
+            }
+        });
+        let weak = Rc::downgrade(&this);
         this.resize.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
                 let id = this.selection.borrow().id.clone();
+                this.width.update();
+                this.height.update();
                 if let Some(id) = id { this.operation(json!({"op":"route","session_id":id,"payload":{"op":"resize","width":this.width.value_as_int(),"height":this.height.value_as_int()}})); }
+                this.resolution_dialog.close();
             }
         });
         if manager {
@@ -443,17 +487,22 @@ impl Shell {
     }
     fn update_selection(&self) {
         let session = self.selected();
+        self.session_actions.set_visible(!session.is_null());
         let running = model::text(&session, "state") == "running";
         self.stop
             .set_sensitive(running || model::text(&session, "state") == "failed");
         self.retry_connection
             .set_sensitive(model::viewable(&session));
         for widget in [
-            self.resize.upcast_ref::<gtk::Widget>(),
+            self.configure_resolution.upcast_ref::<gtk::Widget>(),
+            self.resize.upcast_ref(),
             self.width.upcast_ref(),
             self.height.upcast_ref(),
         ] {
             widget.set_sensitive(running);
+        }
+        if !running {
+            self.resolution_dialog.close();
         }
         self.details.set_visible(!session.is_null());
         self.viewer.label.set_visible(self.viewer.ready());
@@ -519,6 +568,7 @@ impl Shell {
     fn connect_selected(self: &Rc<Self>) {
         self.retry_connection.set_visible(false);
         self.viewer.label.set_visible(false);
+        self.resolution_dialog.close();
         if let Some(cancel) = self.manifest_cancel.borrow_mut().take() {
             cancel.cancel();
         }

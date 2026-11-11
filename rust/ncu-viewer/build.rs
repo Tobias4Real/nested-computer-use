@@ -9,6 +9,14 @@ fn main() {
         .status()
         .unwrap()
         .success());
+    assert!(Command::new("glib-compile-resources")
+        .args(["--sourcedir=resources", "--target"])
+        .arg(out.join("icons.gresource"))
+        .arg("resources/icons.gresource.xml")
+        .status()
+        .unwrap()
+        .success());
+    println!("cargo:rerun-if-changed=resources");
     let mut objects = Vec::new();
     let mut protocols: Vec<_> = std::fs::read_dir(root.join("build/protocols"))
         .expect("run scripts/build-client.sh to generate protocol metadata")

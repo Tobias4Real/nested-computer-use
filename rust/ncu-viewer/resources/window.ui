@@ -27,7 +27,10 @@
               <child><object class="GtkExpander" id="details"><property name="label">Session details</property><property name="margin-start">12</property><property name="margin-end">12</property><property name="margin-bottom">8</property>
                 <property name="child"><object class="GtkScrolledWindow"><property name="hscrollbar-policy">never</property><property name="propagate-natural-height">true</property><property name="max-content-height">220</property><property name="child"><object class="GtkLabel" id="details_text"><property name="xalign">0</property><property name="yalign">0</property><property name="wrap">true</property><property name="selectable">true</property></object></property></object></property>
               </object></child>
-              <child><object class="GtkFlowBox" id="options"><property name="selection-mode">none</property><property name="column-spacing">8</property><property name="row-spacing">8</property><property name="margin-start">8</property><property name="margin-end">8</property><property name="margin-bottom">8</property><property name="max-children-per-line">5</property></object></child>
+              <child><object class="GtkBox" id="session_actions"><property name="spacing">8</property><property name="margin-end">8</property><property name="margin-bottom">8</property>
+              <child><object class="GtkFlowBox" id="options"><property name="hexpand">true</property><property name="selection-mode">none</property><property name="column-spacing">8</property><property name="row-spacing">8</property><property name="margin-start">8</property><property name="margin-end">8</property><property name="max-children-per-line">3</property></object></child>
+              <child><object class="GtkBox" id="ownership"><property name="hexpand">true</property><property name="halign">end</property><property name="valign">end</property></object></child>
+              </object></child>
             </object></property>
           </object>
         </property>

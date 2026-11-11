@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk" version="4.14"/>
+  <requires lib="Adw" version="1.4"/>
+  <object class="GtkAdjustment" id="width_range"><property name="lower">320</property><property name="upper">7680</property><property name="step-increment">16</property><property name="page-increment">160</property><property name="value">1280</property></object>
+  <object class="GtkAdjustment" id="height_range"><property name="lower">240</property><property name="upper">4320</property><property name="step-increment">16</property><property name="page-increment">160</property><property name="value">800</property></object>
+  <object class="AdwWindow" id="resolution_dialog">
+    <property name="title">Configure resolution</property>
+    <property name="modal">true</property>
+    <property name="hide-on-close">true</property>
+    <property name="resizable">false</property>
+    <property name="default-width">360</property>
+    <property name="content"><object class="AdwToolbarView">
+      <child type="top"><object class="AdwHeaderBar"/></child>
+      <property name="content"><object class="GtkBox">
+        <property name="orientation">vertical</property><property name="spacing">16</property>
+        <property name="margin-start">24</property><property name="margin-end">24</property><property name="margin-bottom">24</property>
+        <child><object class="GtkLabel"><property name="label">Set the desktop resolution in pixels. This is independent of the viewer window size and invalidates existing observations.</property><property name="wrap">true</property><property name="xalign">0</property><property name="max-width-chars">40</property></object></child>
+        <child><object class="GtkGrid"><property name="row-spacing">12</property><property name="column-spacing">12</property>
+          <child><object class="GtkLabel"><property name="label">Width</property><property name="xalign">0</property><property name="mnemonic-widget">width</property><layout><property name="column">0</property><property name="row">0</property></layout></object></child>
+          <child><object class="GtkSpinButton" id="width"><property name="adjustment">width_range</property><property name="numeric">true</property><property name="hexpand">true</property><layout><property name="column">1</property><property name="row">0</property></layout></object></child>
+          <child><object class="GtkLabel"><property name="label">Height</property><property name="xalign">0</property><property name="mnemonic-widget">height</property><layout><property name="column">0</property><property name="row">1</property></layout></object></child>
+          <child><object class="GtkSpinButton" id="height"><property name="adjustment">height_range</property><property name="numeric">true</property><property name="hexpand">true</property><layout><property name="column">1</property><property name="row">1</property></layout></object></child>
+        </object></child>
+        <child><object class="GtkBox"><property name="spacing">8</property><property name="halign">end</property>
+          <child><object class="GtkButton" id="cancel"><property name="label">Cancel</property></object></child>
+          <child><object class="GtkButton" id="resize"><property name="label">Set desktop size</property><style><class name="suggested-action"/></style></object></child>
+        </object></child>
+      </object></property>
+    </object></property>
+  </object>
+</interface>

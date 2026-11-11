@@ -33,16 +33,14 @@ pub struct Viewer {
     core: Rc<RefCell<Core>>,
     pub picture: gtk::Widget,
     pub label: gtk::Label,
-    pub take: gtk::Widget,
-    pub resume: gtk::Widget,
+    pub control: gtk::Widget,
 }
 struct Core {
     weak: Weak<RefCell<Core>>,
     window: gtk::Window,
     picture: gtk::Picture,
     label: gtk::Label,
-    take: gtk::Button,
-    resume: gtk::Button,
+    control_toggle: gtk::ToggleButton,
     events: Box<Events>,
     host_events: Box<Events>,
     host: *mut Proxy,
@@ -168,18 +166,21 @@ impl Viewer {
             .build();
         picture.update_property(&[gtk::accessible::Property::Label("Session desktop")]);
         let label = gtk::Label::new(Some("Connecting…"));
-        let take = gtk::Button::with_label("Take control");
-        let resume = gtk::Button::with_label("Return to agent");
-        take.set_sensitive(false);
-        resume.set_sensitive(false);
+        gio::resources_register_include!("icons.gresource").map_err(|e| e.to_string())?;
+        gtk::IconTheme::for_display(&gtk::prelude::WidgetExt::display(&window))
+            .add_resource_path("/org/ncu/viewer/icons");
+        let control_toggle = gtk::ToggleButton::new();
+        control_toggle.set_icon_name("ncu-human-symbolic");
+        control_toggle.set_tooltip_text(Some("Agent has control · Take control (F12)"));
+        control_toggle.update_property(&[gtk::accessible::Property::Label("Take control")]);
+        control_toggle.set_sensitive(false);
         let core = Rc::new_cyclic(|weak| {
             RefCell::new(Core {
                 weak: weak.clone(),
                 window: window.clone(),
                 picture: picture.clone(),
                 label: label.clone(),
-                take: take.clone(),
-                resume: resume.clone(),
+                control_toggle: control_toggle.clone(),
                 events: Box::default(),
                 host_events: Box::default(),
                 host: null_mut(),
@@ -276,17 +277,19 @@ impl Viewer {
             wl_display_flush(c.host);
         }
         let weak = Rc::downgrade(&core);
-        take.connect_clicked(move |_| {
-            if let Some(c) = weak.upgrade() {
-                let pic = c.borrow().picture.clone();
-                pic.grab_focus();
-                c.borrow_mut().take_control();
-            }
-        });
-        let weak = Rc::downgrade(&core);
-        resume.connect_clicked(move |_| {
-            if let Some(c) = weak.upgrade() {
-                c.borrow_mut().return_control();
+        control_toggle.connect_clicked(move |_| {
+            if let Some(core) = weak.upgrade() {
+                let human = core.borrow().mode == 0;
+                if human {
+                    core.borrow_mut().return_control();
+                } else {
+                    let picture = core.borrow().picture.clone();
+                    picture.grab_focus();
+                    core.borrow_mut().take_control();
+                }
+                // The compositor confirms ownership asynchronously. Keep the
+                // toggle tied to that state, including F12 and other viewers.
+                core.borrow().status();
             }
         });
         let input = gtk::EventControllerLegacy::new();
@@ -406,9 +409,13 @@ impl Viewer {
             core,
             picture: picture.upcast(),
             label,
-            take: take.upcast(),
-            resume: resume.upcast(),
+            control: control_toggle.upcast(),
         })
+    }
+    pub fn desktop_size(&self) -> Option<(u32, u32)> {
+        let core = self.core.borrow();
+        (core.ready && core.output_width > 0 && core.output_height > 0)
+            .then_some((core.output_width, core.output_height))
     }
     pub fn connect(&self, endpoint: &str, id: &str, node: &str) -> Result<(), String> {
         if endpoint.as_bytes().contains(&0) || endpoint.len() >= 108 {
@@ -538,6 +545,29 @@ impl Core {
         }
     }
     fn status(&self) {
+        let human = self.mode == 0;
+        self.control_toggle.set_active(human);
+        // Show who receives control when clicked, matching the action label.
+        self.control_toggle.set_icon_name(if human {
+            "ncu-agent-symbolic"
+        } else {
+            "ncu-human-symbolic"
+        });
+        let action = if human {
+            "Return to agent"
+        } else {
+            "Take control"
+        };
+        self.control_toggle
+            .update_property(&[gtk::accessible::Property::Label(action)]);
+        self.control_toggle.set_tooltip_text(Some(&format!(
+            "{} · {action} (F12)",
+            if human {
+                "Human has control"
+            } else {
+                "Agent has control"
+            }
+        )));
         if self.remote.is_null() || self.stopped {
             self.picture.set_cursor_from_name(Some("default"));
             return;
@@ -652,8 +682,8 @@ impl Core {
             self.output_height = 0;
             self.output_scale = 1;
             self.failure = None;
-            self.take.set_sensitive(false);
-            self.resume.set_sensitive(false);
+            self.control_toggle.set_sensitive(false);
+            self.status();
             self.stats();
         }
     }
@@ -804,8 +834,7 @@ impl Core {
                     self.seat,
                 );
                 self.ready = true;
-                self.take.set_sensitive(true);
-                self.resume.set_sensitive(true);
+                self.control_toggle.set_sensitive(true);
                 self.status();
                 self.flush();
             }

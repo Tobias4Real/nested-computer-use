@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/org/ncu/viewer">
+    <file>icons/scalable/actions/ncu-human-symbolic.svg</file>
+    <file>icons/scalable/actions/ncu-agent-symbolic.svg</file>
+  </gresource>
+</gresources>
