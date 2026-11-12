@@ -41,6 +41,7 @@ struct Core {
     picture: gtk::Picture,
     label: gtk::Label,
     control_toggle: gtk::ToggleButton,
+    control_label: gtk::Label,
     control_icon: gtk::Image,
     events: Box<Events>,
     host_events: Box<Events>,
@@ -173,7 +174,8 @@ impl Viewer {
         let control_toggle = gtk::ToggleButton::new();
         let control_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let control_icon = gtk::Image::from_icon_name("ncu-agent-symbolic");
-        control_content.append(&gtk::Label::new(Some("Control")));
+        let control_label = gtk::Label::new(Some("Agent"));
+        control_content.append(&control_label);
         control_content.append(&control_icon);
         control_toggle.set_child(Some(&control_content));
         control_toggle.set_tooltip_text(Some("Agent has control · Take control (F12)"));
@@ -186,6 +188,7 @@ impl Viewer {
                 picture: picture.clone(),
                 label: label.clone(),
                 control_toggle: control_toggle.clone(),
+                control_label: control_label.clone(),
                 control_icon: control_icon.clone(),
                 events: Box::default(),
                 host_events: Box::default(),
@@ -565,6 +568,8 @@ impl Core {
     fn status(&self) {
         let human = self.mode == 0;
         self.control_toggle.set_active(human);
+        self.control_label
+            .set_label(if human { "User" } else { "Agent" });
         self.control_icon.set_icon_name(Some(if human {
             "ncu-human-symbolic"
         } else {
