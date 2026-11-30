@@ -1,7 +1,7 @@
 //! Native ABI only. Every pointer is confined to GTK's thread. The host display,
 //! surface, keyboard map and pointer are borrowed from GDK, never dispatched or
-//! disconnected here. Generated protocol callbacks only append owned events;
-//! they never borrow viewer state or unwind into libwayland.
+//! disconnected here. Generated protocol callbacks attach listeners to newly
+//! advertised objects and enqueue events without borrowing viewer state.
 #![allow(dead_code)]
 use std::ffi::{c_char, c_int, c_void};
 #[repr(C)]

@@ -36,14 +36,14 @@ index 67c0d3d..277874b 100644
  	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
 diff --git a/protocols/ncu-control-v1.xml b/protocols/ncu-control-v1.xml
 new file mode 100644
-index 0000000..ce3a097
+index 0000000..77476ce
 --- /dev/null
 +++ b/protocols/ncu-control-v1.xml
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,83 @@
 +<?xml version="1.0" encoding="UTF-8"?>
 +<protocol name="ncu_control_v1">
 +  <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
-+  <interface name="ncu_control_v1" version="5">
++  <interface name="ncu_control_v1" version="6">
 +    <description summary="Private nested session input lease">
 +      Available to the inherited agent connection and one UID-authenticated preview.
 +      Mode 0 is manual,
@@ -95,6 +95,32 @@ index 0000000..ce3a097
 +        Coordinates are screenshot pixels; invalidate cached state on state events.
 +      </description>
 +    </request>
++    <request name="set_clipboard" since="6">
++      <description summary="Publish a preview text selection for the current manual epoch">
++        The compositor creates the source and replies with published. It changes
++        the seat selection only for the preview connection in manual mode and
++        only if the supplied epoch is current. Rejection preserves the current
++        clipboard. The source offers UTF-8 plain text on the regular clipboard.
++      </description>
++      <arg name="epoch" type="uint"/>
++      <arg name="id" type="new_id" interface="ncu_clipboard_source_v1"/>
++    </request>
++  </interface>
++  <interface name="ncu_clipboard_source_v1" version="1">
++    <request name="destroy" type="destructor"/>
++    <event name="published">
++      <arg name="accepted" type="uint" summary="1 if the selection was applied, otherwise 0"/>
++    </event>
++    <event name="send">
++      <description summary="Write the UTF-8 text to the descriptor and close it"/>
++      <arg name="fd" type="fd"/>
++    </event>
++    <event name="cancelled">
++      <description summary="The selection has ended">
++        Destroy the source after receiving this event. Finish writes already
++        requested if the preview still has manual ownership.
++      </description>
++    </event>
 +  </interface>
 +</protocol>
 diff --git a/src/input/cursor.c b/src/input/cursor.c
@@ -315,10 +341,10 @@ index a9afdc4..6c6ba48 100644
    'snap-constraints.c',
 diff --git a/src/ncu.c b/src/ncu.c
 new file mode 100644
-index 0000000..391d2f3
+index 0000000..3dda924
 --- /dev/null
 +++ b/src/ncu.c
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,440 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Opt-in, private-FD input ownership for a nested labwc session. */
 +#define _GNU_SOURCE
@@ -329,6 +355,7 @@ index 0000000..391d2f3
 +#include <stdio.h>
 +#include <string.h>
 +#include <wlr/types/wlr_xdg_shell.h>
++#include <wlr/types/wlr_data_device.h>
 +#include <wlr/backend/wayland.h>
 +#include <wlr/types/wlr_seat.h>
 +#include <wlr/types/wlr_cursor.h>
@@ -363,6 +390,40 @@ index 0000000..391d2f3
 +static struct wl_resource *ping_resource;
 +static struct wl_event_source *ping_deadline;
 +static uint32_t ping_serial, barrier_cookie;
++
++struct clipboard_source {
++	struct wlr_data_source base;
++	struct wl_resource *resource;
++};
++static struct clipboard_source *clipboard;
++
++static void clipboard_send(struct wlr_data_source *base, const char *mime_type, int32_t fd) {
++	struct clipboard_source *source = wl_container_of(base, source, base);
++	ncu_clipboard_source_v1_send_send(source->resource, fd);
++	close(fd);
++}
++
++static void clipboard_destroy(struct wlr_data_source *base) {
++	struct clipboard_source *source = wl_container_of(base, source, base);
++	if (clipboard == source) {
++		clipboard = NULL;
++	}
++	if (source->resource) {
++		wl_resource_set_user_data(source->resource, NULL);
++		ncu_clipboard_source_v1_send_cancelled(source->resource);
++	}
++	free(source);
++}
++
++static const struct wlr_data_source_impl clipboard_impl = {
++	.send = clipboard_send, .destroy = clipboard_destroy,
++};
++
++static void clear_clipboard(void) {
++	if (clipboard) {
++		wlr_data_source_destroy(&clipboard->base);
++	}
++}
 +
 +static void finish_barrier(uint32_t status) {
 +	if (!ping_resource) { return; }
@@ -534,6 +595,7 @@ index 0000000..391d2f3
 +	/* A queued virtual keymap must not replace the manual keyboard map. */
 +	wlr_seat_set_keyboard(ws, &seat->keyboard_group->keyboard);
 +	agent_mode = mode && owner;
++	if (agent_mode) { clear_clipboard(); }
 +	struct output *out;
 +	char title[256];
 +	snprintf(title, sizeof(title), "Nested Computer Use [%s] - %s - F12 takeover/resume",
@@ -600,13 +662,65 @@ index 0000000..391d2f3
 +static void get_pointer_req(struct wl_client *c, struct wl_resource *r) {
 +	ncu_pointer_lock_changed();
 +}
++static void clipboard_resource_destroy(struct wl_resource *resource) {
++	struct clipboard_source *source = wl_resource_get_user_data(resource);
++	if (source) {
++		source->resource = NULL;
++		wlr_data_source_destroy(&source->base);
++	}
++}
++static const struct ncu_clipboard_source_v1_interface clipboard_resource_impl = {
++	.destroy = destroy_req,
++};
++
++static void set_clipboard_req(struct wl_client *client, struct wl_resource *control_resource,
++		uint32_t requested_epoch, uint32_t id) {
++	struct wl_resource *resource = wl_resource_create(client, &ncu_clipboard_source_v1_interface, 1, id);
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(resource, &clipboard_resource_impl, NULL, clipboard_resource_destroy);
++	if (client != preview || agent_mode || requested_epoch != epoch) {
++		ncu_clipboard_source_v1_send_published(resource, 0);
++		return;
++	}
++
++	struct clipboard_source *source = calloc(1, sizeof(*source));
++	if (!source) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wlr_data_source_init(&source->base, &clipboard_impl);
++	static const char *const mime_types[] = {
++		"text/plain;charset=utf-8", "UTF8_STRING", "text/plain",
++	};
++	for (size_t i = 0; i < sizeof(mime_types) / sizeof(*mime_types); ++i) {
++		char *mime = strdup(mime_types[i]);
++		char **entry = mime ? wl_array_add(&source->base.mime_types, sizeof(*entry)) : NULL;
++		if (!entry) {
++			free(mime);
++			wlr_data_source_destroy(&source->base);
++			wl_client_post_no_memory(client);
++			return;
++		}
++		*entry = mime;
++	}
++	source->resource = resource;
++	wl_resource_set_user_data(resource, source);
++	wlr_seat_set_selection(srv->seat.seat, &source->base, wl_display_next_serial(srv->wl_display));
++	clipboard = source;
++	ncu_clipboard_source_v1_send_published(resource, 1);
++}
++
 +static const struct ncu_control_v1_interface impl = {
 +	.destroy = destroy_req, .set_mode = mode_req, .arm = arm_req, .disarm = disarm_req, .resize = resize_req,
-+	.read_barrier = read_barrier_req, .get_pointer = get_pointer_req,
++	.read_barrier = read_barrier_req, .get_pointer = get_pointer_req, .set_clipboard = set_clipboard_req,
 +};
 +static void control_destroy(struct wl_resource *r) {
 +	if (r == preview_control) {
 +		preview_control = NULL;
++		clear_clipboard();
 +		if (preview_armed) { change_mode(false); }
 +	} else {
 +		control = NULL;
@@ -660,7 +774,7 @@ index 0000000..391d2f3
 +	if (!owner) { abort(); }
 +	owner_destroy.notify = disconnect_owner;
 +	wl_client_add_destroy_listener(owner, &owner_destroy);
-+	if (!wl_global_create(server->wl_display, &ncu_control_v1_interface, 5, NULL, bind_control)) { abort(); }
++	if (!wl_global_create(server->wl_display, &ncu_control_v1_interface, 6, NULL, bind_control)) { abort(); }
 +	if (!wl_display_add_protocol_logger(server->wl_display, observe_pong, NULL)) { abort(); }
 +	const char *preview_fd = getenv("LABWC_NCU_PREVIEW_FD");
 +	if (preview_fd) {

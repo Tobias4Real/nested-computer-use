@@ -101,6 +101,7 @@ impl Core {
             self.release_control();
             unsafe {
                 ncu_control_v1_set_mode(self.control, 1);
+                self.clipboard_return();
             }
             self.flush();
         }

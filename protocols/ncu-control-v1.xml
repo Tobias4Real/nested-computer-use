@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="ncu_control_v1">
   <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
-  <interface name="ncu_control_v1" version="5">
+  <interface name="ncu_control_v1" version="6">
     <description summary="Private nested session input lease">
       Available to the inherited agent connection and one UID-authenticated preview.
       Mode 0 is manual,
@@ -53,5 +53,31 @@
         Coordinates are screenshot pixels; invalidate cached state on state events.
       </description>
     </request>
+    <request name="set_clipboard" since="6">
+      <description summary="Publish a preview text selection for the current manual epoch">
+        The compositor creates the source and replies with published. It changes
+        the seat selection only for the preview connection in manual mode and
+        only if the supplied epoch is current. Rejection preserves the current
+        clipboard. The source offers UTF-8 plain text on the regular clipboard.
+      </description>
+      <arg name="epoch" type="uint"/>
+      <arg name="id" type="new_id" interface="ncu_clipboard_source_v1"/>
+    </request>
+  </interface>
+  <interface name="ncu_clipboard_source_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <event name="published">
+      <arg name="accepted" type="uint" summary="1 if the selection was applied, otherwise 0"/>
+    </event>
+    <event name="send">
+      <description summary="Write the UTF-8 text to the descriptor and close it"/>
+      <arg name="fd" type="fd"/>
+    </event>
+    <event name="cancelled">
+      <description summary="The selection has ended">
+        Destroy the source after receiving this event. Finish writes already
+        requested if the preview still has manual ownership.
+      </description>
+    </event>
   </interface>
 </protocol>

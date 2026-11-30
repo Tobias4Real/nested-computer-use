@@ -13,6 +13,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 /usr/bin/python3 tests/input_events.py
 /usr/bin/python3 tests/window_menu.py
 /usr/bin/python3 tests/preview_startup.py
+/usr/bin/python3 tests/preview_clipboard.py
 /usr/bin/python3 tests/preview_integration.py
 /usr/bin/python3 tests/helium_text.py
 /usr/bin/python3 tests/text_input.py

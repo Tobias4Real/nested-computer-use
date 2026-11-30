@@ -1,6 +1,7 @@
 //! GTK-thread-owned native Rust viewer. libwayland callbacks enqueue copied
 //! events, avoiding aliased mutable Rust references during dispatch. No host
 //! roundtrip/dispatch and no Send/Sync escape hatches are used.
+mod clipboard;
 mod ffi;
 mod input;
 mod ownership;
@@ -34,6 +35,8 @@ pub struct Viewer {
     pub picture: gtk::Widget,
     pub label: gtk::Label,
     pub control: gtk::Widget,
+    pub clipboard_send: gtk::Button,
+    pub clipboard_get: gtk::Button,
 }
 struct Core {
     weak: Weak<RefCell<Core>>,
@@ -43,6 +46,7 @@ struct Core {
     control_toggle: gtk::ToggleButton,
     control_label: gtk::Label,
     control_icon: gtk::Image,
+    clipboard: clipboard::Clipboard,
     events: Box<Events>,
     host_events: Box<Events>,
     host: *mut Proxy,
@@ -149,7 +153,11 @@ fn consume_button(events: &Events, monitor: *mut Proxy, time: u32, down: bool) {
     }
 }
 impl Viewer {
-    pub fn new(window: &impl IsA<gtk::Window>, shm: bool) -> Result<Self, String> {
+    pub fn new(
+        window: &impl IsA<gtk::Window>,
+        shm: bool,
+        toasts: &adw::ToastOverlay,
+    ) -> Result<Self, String> {
         assert!(gtk::is_initialized_main_thread());
         let window = window.as_ref().clone();
         if !gtk::prelude::WidgetExt::display(&window)
@@ -190,6 +198,7 @@ impl Viewer {
                 control_toggle: control_toggle.clone(),
                 control_label: control_label.clone(),
                 control_icon: control_icon.clone(),
+                clipboard: clipboard::Clipboard::new(toasts),
                 events: Box::default(),
                 host_events: Box::default(),
                 host: null_mut(),
@@ -276,6 +285,7 @@ impl Viewer {
                 stats_path: std::env::var("NCU_PREVIEW_STATS").ok(),
             })
         });
+        clipboard::Clipboard::connect_buttons(&core);
         unsafe {
             let mut c = core.borrow_mut();
             c.host = gdk_wayland_display_get_wl_display(
@@ -422,11 +432,15 @@ impl Viewer {
                 glib::ControlFlow::Break
             }
         });
+        let clipboard_send = core.borrow().clipboard.send.clone();
+        let clipboard_get = core.borrow().clipboard.get.clone();
         Ok(Self {
             core,
             picture: picture.upcast(),
             label,
             control: control_toggle.upcast(),
+            clipboard_send,
+            clipboard_get,
         })
     }
     pub fn focus_desktop(&self) {
@@ -558,7 +572,10 @@ impl Core {
         let events = self.events.0.take();
         for event in events {
             if self.stopped {
-                break;
+                if let Event::ExtDataControlDeviceV1DataOffer { id, .. } = event {
+                    unsafe { wl_proxy_destroy(id) };
+                }
+                continue;
             }
             unsafe {
                 self.event(event);
@@ -566,6 +583,7 @@ impl Core {
         }
     }
     fn status(&self) {
+        self.update_clipboard_buttons();
         let human = self.mode == 0;
         self.control_toggle.set_active(human);
         self.control_label
@@ -643,6 +661,7 @@ impl Core {
                 source.remove();
             }
             destroy(&mut self.setup_sync);
+            self.clipboard.disconnect();
             if !self.frame.is_null() {
                 zwlr_screencopy_frame_v1_destroy(self.frame);
                 self.frame = null_mut();
@@ -764,6 +783,9 @@ impl Core {
                         "wl_seat" => {
                             self.seat = bind(object, name, &raw const wl_seat_interface, 1)
                         }
+                        "ext_data_control_manager_v1" => {
+                            self.clipboard.bind(object, name);
+                        }
                         "zwlr_screencopy_manager_v1" if version >= 3 => {
                             self.capture = bind(
                                 object,
@@ -808,8 +830,12 @@ impl Core {
                                 self.fail("Rebuild labwc and start a fresh session for interactive preview");
                                 return;
                             }
-                            self.control =
-                                bind(object, name, &raw const ncu_control_v1_interface, 4);
+                            self.control = bind(
+                                object,
+                                name,
+                                &raw const ncu_control_v1_interface,
+                                version.min(6),
+                            );
                             ncu_control_v1_listen(self.control, &self.events);
                         }
                         _ => {}
@@ -853,6 +879,7 @@ impl Core {
                     self.keyboard_manager,
                     self.seat,
                 );
+                self.clipboard.connect_device(self.seat, &self.events);
                 self.ready = true;
                 self.resume_control();
                 self.control_toggle.set_sensitive(true);
@@ -894,6 +921,7 @@ impl Core {
             NcuControlV1State { mode, epoch, .. } => {
                 self.mode = mode;
                 self.epoch = epoch;
+                self.clipboard_state_changed();
                 self.armed = false;
                 self.clear_input();
                 self.arm_pending = false;
@@ -1042,7 +1070,7 @@ impl Core {
                 self.end_frame();
             }
             ZwlrScreencopyFrameV1Ready { .. } => self.frame_ready(),
-            _ => {}
+            event => self.clipboard_event(event),
         }
     }
     fn tick(&mut self) {
@@ -1247,7 +1275,7 @@ mod interop_tests {
                 .default_width(640)
                 .default_height(480)
                 .build();
-            let viewer = Viewer::new(&window, shm).unwrap();
+            let viewer = Viewer::new(&window, shm, &adw::ToastOverlay::new()).unwrap();
             window.set_child(Some(&viewer.picture));
             window.present();
             viewer.connect(&endpoint, "interop", &node).unwrap();

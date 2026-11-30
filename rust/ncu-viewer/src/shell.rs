@@ -88,7 +88,10 @@ impl Shell {
             split.set_collapsed(true);
             split.set_show_sidebar(false);
         }
-        let viewer = Viewer::new(&window, options.shm)?;
+        let viewer = Viewer::new(&window, options.shm, &toasts)?;
+        let header: adw::HeaderBar = builder.object("header").unwrap();
+        header.pack_end(&viewer.clipboard_get);
+        header.pack_end(&viewer.clipboard_send);
         let controls: gtk::Box = builder.object("controls").unwrap();
         controls.set_visible(false);
         let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(

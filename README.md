@@ -222,9 +222,21 @@ allowing continuous Blender orbit/pan. On unlock, the
 preview restores the host cursor to the application's position and preserves
 relative movement until the pointer leaves the preview, even if the host ignores
 the restoration hint. Clicking or scrolling does not reposition the cursor.
-Keyboard layouts come from
-GTK's host Wayland keyboard map. Clipboard transfer, IME composition and touch/tablet
-forwarding are not implemented; host-reserved shortcuts remain host shortcuts.
+Keyboard layouts come from GTK's host Wayland keyboard map. Host-reserved
+shortcuts remain host shortcuts. IME composition and touch/tablet forwarding
+are unavailable.
+
+While you have control, use the clipboard buttons in the viewer header.
+
+- **Send clipboard to session** puts host clipboard text on the session clipboard.
+  After the viewer confirms the transfer, paste normally in the application,
+  for example with Ctrl+V in an editor or Ctrl+Shift+V in a terminal.
+- **Get clipboard from session** puts session clipboard text on the host
+  clipboard. Copy in the session application first, then click the button.
+
+Transfers support plain text up to 1 MiB. The viewer releases the clipboard
+text it supplied to the session when you return control or disconnect.
+Sending from the host requires a session started with the updated compositor.
 
 To restore a minimized application while in manual mode, right-click an empty
 area of the nested desktop, open **Windows**, and select the application.
