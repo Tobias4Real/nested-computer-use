@@ -14,8 +14,13 @@ GTK 4.14 and libadwaita 1.4 remain the native floors.
 
 `protocols.py` generates low-level Rust requests, listeners and owned event
 records from the committed protocol XML and system Wayland XML. This small
-build-time Python generator adds no Python package dependencies. The build
-compiles only wayland-scanner's C interface metadata, not a C viewer core.
+build-time Python generator adds no Python package dependencies. Cargo runs
+`wayland-scanner` in its own output directory to compile C interface metadata.
+With native dependencies installed, `cargo test --locked --manifest-path
+rust/Cargo.toml` works from a fresh checkout. The client script generates
+separate protocol files for the C helper and integration tests.
+The compositor build reads the labwc, wlroots and libsfdo commits from
+`versions.json`.
 Native GBM, xkbcommon and GDK Wayland integration use reviewed direct ABI calls.
 No extra async runtime, host Wayland dispatcher or service is introduced.
 
@@ -29,9 +34,14 @@ No extra async runtime, host Wayland dispatcher or service is introduced.
 - `model.rs`: selection generations, stale-reply suppression and lifecycle
   eligibility. Terminal sessions cannot reconnect with stale viewability.
 - `broker.rs`: cancellable asynchronous CLI RPCs, bounded deadlines and teardown.
-- `viewer/mod.rs`: GTK-thread-owned connection, cancellable GIO Unix socket
-  setup, two asynchronous setup barriers, three-second deadline, registry,
-  frame-clock/damage-driven capture, GPU fallback and diagnostics.
+- `viewer/mod.rs` owns the GTK-thread lifecycle. A `SessionConnection` exists
+  from the start of cancellable GIO setup through teardown. It owns the private
+  display, protocol proxies and event source. Setup uses two asynchronous
+  barriers and a three-second deadline. Disconnect releases clipboard objects,
+  resets `CaptureState` and `ManualInput`, then drops the connection. `HostInput`
+  keeps the host registry and keymap across session changes.
+- `viewer/capture.rs` schedules frame-clock and damage-driven capture, selects
+  reusable slots and falls back to shared memory when DMA-BUF import fails.
 - `viewer/input.rs`: manual ownership/arming/epoch handling, borrowed GTK host
   keymap, repeat suppression, modifiers/buttons/scrolling, letterbox/scale
   mapping, relative motion, pointer locking and cursor restoration. An owned

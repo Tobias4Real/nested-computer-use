@@ -18,14 +18,22 @@ fn main() {
         .success());
     println!("cargo:rerun-if-changed=resources");
     let mut objects = Vec::new();
-    let mut protocols: Vec<_> = std::fs::read_dir(root.join("build/protocols"))
-        .expect("run scripts/build-client.sh to generate protocol metadata")
+    let mut protocols: Vec<_> = std::fs::read_dir(root.join("protocols"))
+        .expect("missing protocol XML directory")
         .map(|p| p.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|s| s == "c"))
+        .filter(|p| p.extension().is_some_and(|s| s == "xml"))
         .collect();
     protocols.sort();
-    for source in protocols {
-        let object = out.join(source.file_name().unwrap()).with_extension("o");
+    for xml in protocols {
+        let source = out.join(xml.file_name().unwrap()).with_extension("c");
+        assert!(Command::new("wayland-scanner")
+            .arg("private-code")
+            .arg(&xml)
+            .arg(&source)
+            .status()
+            .expect("wayland-scanner is required to build the viewer")
+            .success());
+        let object = source.with_extension("o");
         assert!(Command::new("cc")
             .args(["-fPIC", "-c"])
             .arg(&source)
@@ -36,9 +44,14 @@ fn main() {
             .success());
         objects.push(object);
     }
+    // Recreate the archive so removed XML files cannot leave stale members.
+    let archive = out.join("libncu_protocols.a");
+    if archive.exists() {
+        std::fs::remove_file(&archive).unwrap();
+    }
     assert!(Command::new("ar")
         .arg("crs")
-        .arg(out.join("libncu_protocols.a"))
+        .arg(archive)
         .args(objects)
         .status()
         .unwrap()
@@ -48,7 +61,11 @@ fn main() {
     for lib in ["wayland-client", "xkbcommon", "gbm"] {
         println!("cargo:rustc-link-lib={lib}");
     }
-    for path in ["protocols.py", "../../protocols", "../../build/protocols"] {
+    for path in [
+        "protocols.py",
+        "../../protocols",
+        "/usr/share/wayland/wayland.xml",
+    ] {
         println!("cargo:rerun-if-changed={path}");
     }
 }

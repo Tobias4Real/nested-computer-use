@@ -310,12 +310,13 @@ fn read_text(
 
 impl Core {
     fn clipboard_send_supported(&self) -> bool {
-        !self.control.is_null() && unsafe { wl_proxy_get_version(self.control) >= 6 }
+        !self.session().control.is_null()
+            && unsafe { wl_proxy_get_version(self.session().control) >= 6 }
     }
 
     fn clipboard_available(&self) -> bool {
         self.state == ConnectionState::Ready
-            && self.mode == 0
+            && self.manual.mode == 0
             && self.clipboard.return_sync.is_null()
             && !self.clipboard.device.is_null()
     }
@@ -357,8 +358,8 @@ impl Core {
 
     fn clipboard_barrier(&mut self) {
         unsafe {
-            self.clipboard.sync = wl_display_sync(self.remote);
-            wl_callback_listen(self.clipboard.sync, &self.events);
+            self.clipboard.sync = wl_display_sync(self.session().remote);
+            wl_callback_listen(self.clipboard.sync, &self.session().events);
         }
         self.flush();
     }
@@ -366,13 +367,13 @@ impl Core {
     pub(super) unsafe fn clipboard_return(&mut self) {
         self.clipboard.revoke();
         destroy(&mut self.clipboard.return_sync);
-        self.clipboard.return_sync = wl_display_sync(self.remote);
-        wl_callback_listen(self.clipboard.return_sync, &self.events);
+        self.clipboard.return_sync = wl_display_sync(self.session().remote);
+        wl_callback_listen(self.clipboard.return_sync, &self.session().events);
         self.update_clipboard_buttons();
     }
 
     pub(super) unsafe fn clipboard_state_changed(&mut self) {
-        if self.mode != 0 {
+        if self.manual.mode != 0 {
             self.clipboard.revoke();
         } else if !self.clipboard_available()
             || self
@@ -380,7 +381,7 @@ impl Core {
                 .pending
                 .as_ref()
                 .and_then(|pending| pending.epoch)
-                .is_some_and(|epoch| epoch != self.epoch)
+                .is_some_and(|epoch| epoch != self.manual.epoch)
         {
             self.clipboard.cancel();
         }
@@ -390,7 +391,7 @@ impl Core {
         self.clipboard_available()
             && self.window.is_active()
             && pending.generation == self.generation
-            && pending.epoch.is_none_or(|epoch| epoch == self.epoch)
+            && pending.epoch.is_none_or(|epoch| epoch == self.manual.epoch)
     }
 
     fn begin_clipboard_read(
@@ -519,8 +520,8 @@ impl Core {
             return;
         };
         let proxy = unsafe {
-            let proxy = ncu_control_v1_set_clipboard(self.control, epoch);
-            ncu_clipboard_source_v1_listen(proxy, &self.events);
+            let proxy = ncu_control_v1_set_clipboard(self.session().control, epoch);
+            ncu_clipboard_source_v1_listen(proxy, &self.session().events);
             proxy
         };
         // A submitted selection may already have displaced the old one.
@@ -543,7 +544,7 @@ impl Core {
         }
         match pending.transfer {
             Transfer::Start(direction) => {
-                pending.epoch = Some(self.epoch);
+                pending.epoch = Some(self.manual.epoch);
                 match direction {
                     Direction::ToSession => self.read_host_clipboard(pending),
                     Direction::ToHost => self.read_session_clipboard(pending),
@@ -740,7 +741,7 @@ mod tests {
     fn begin_host_read(core: &mut Core) {
         core.clipboard.pending = Some(Pending {
             generation: core.generation,
-            epoch: Some(core.epoch),
+            epoch: Some(core.manual.epoch),
             transfer: Transfer::Read(Reading {
                 direction: Direction::ToSession,
                 cancel: gio::Cancellable::new(),
@@ -778,8 +779,8 @@ mod tests {
         let original_offer = viewer.core.borrow().clipboard.selection_offer.proxy;
 
         viewer.core.borrow_mut().take_control();
-        spin(|| viewer.core.borrow().mode == 0);
-        let stale_epoch = viewer.core.borrow().epoch;
+        spin(|| viewer.core.borrow().manual.mode == 0);
+        let stale_epoch = viewer.core.borrow().manual.epoch;
         let output = std::process::Command::new(cli)
             .args(["mode", "--session", &manifest, "agent"])
             .output()
@@ -791,7 +792,7 @@ mod tests {
             let source = {
                 let mut core = viewer.core.borrow_mut();
                 unsafe {
-                    let source = ncu_control_v1_set_clipboard(core.control, stale_epoch);
+                    let source = ncu_control_v1_set_clipboard(core.session().control, stale_epoch);
                     ncu_clipboard_source_v1_listen(source, &reply);
                     core.flush();
                     source
@@ -809,11 +810,11 @@ mod tests {
             );
         };
         // The GUI has yet to dispatch the external ownership change.
-        assert_eq!(viewer.core.borrow().mode, 0);
+        assert_eq!(viewer.core.borrow().manual.mode, 0);
         reject_stale();
-        assert_eq!(viewer.core.borrow().mode, 1);
+        assert_eq!(viewer.core.borrow().manual.mode, 1);
         viewer.core.borrow_mut().take_control();
-        spin(|| viewer.core.borrow().mode == 0);
+        spin(|| viewer.core.borrow().manual.mode == 0);
         reject_stale(); // Correct mode, stale epoch.
 
         window.clipboard().set_text(&"x".repeat(MAX_TEXT_BYTES + 1));
@@ -880,7 +881,16 @@ mod tests {
 
         // Withhold the replacement's reply as the older paste drains slowly.
         // Its writes must survive more than one idle interval in total.
-        viewer.core.borrow_mut().source.take().unwrap().remove();
+        viewer
+            .core
+            .borrow_mut()
+            .session
+            .as_mut()
+            .unwrap()
+            .source
+            .take()
+            .unwrap()
+            .remove();
         submit("new selection");
         let resume_at = Instant::now() + PASTE_IDLE_TIMEOUT + Duration::from_millis(200);
         let mut received = Vec::new();
@@ -922,7 +932,7 @@ mod tests {
 
         let reader = begin_paste();
         viewer.core.borrow_mut().return_control();
-        spin(|| viewer.core.borrow().mode == 1);
+        spin(|| viewer.core.borrow().manual.mode == 1);
         assert!(drain_paste(reader).len() < payload.len());
         assert!(viewer.core.borrow().clipboard.pastes.is_empty());
 

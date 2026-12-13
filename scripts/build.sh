@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-expected=12987307a5de32db5acbb3f59d41277373ab969e
+pinned_commit() {
+    /usr/bin/python3 -c 'import json, sys
+with open("versions.json") as pins:
+    print(json.load(pins)[sys.argv[1]]["commit"])' "$1"
+}
+expected=$(pinned_commit labwc)
 mkdir -p vendor build
 if [[ ! -d vendor/labwc/.git ]]; then
     git clone --no-checkout https://github.com/labwc/labwc.git vendor/labwc
@@ -23,16 +28,14 @@ done
 # Meson can retain an existing subproject checkout after its wrap pin changes.
 check_subproject_pins() {
     local name commit source
-    while read -r name commit; do
+    for name in wlroots libsfdo; do
+        commit=$(pinned_commit "$name")
         source="vendor/labwc/subprojects/$name"
         if [[ -d "$source" ]] && [[ $(git -C "$source" rev-parse HEAD) != "$commit" ]]; then
             echo "Unexpected $name checkout; preserve it and move it aside to fetch the pinned source." >&2
             exit 1
         fi
-    done <<'PINS'
-wlroots 88a869855742281c98c22cab9641b317b8d065ef
-libsfdo 82115b19317f065ea3c4f52e62549bec81521203
-PINS
+    done
 }
 check_subproject_pins
 meson_args=(--buildtype=debugoptimized --force-fallback-for=wlroots,libsfdo
