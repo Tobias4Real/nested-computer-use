@@ -103,6 +103,7 @@ async function watch(id, signal) {
   const selectedCodec = response.headers.get("X-NCU-Codec");
   if (!supported.includes(selectedCodec)) throw new Error("Unsupported stream codec.");
   const { label, codec } = codecs[selectedCodec];
+  const backend = { vulkan: "Vulkan Video", vaapi: "VA-API", software: "CPU" }[response.headers.get("X-NCU-Backend")];
   const config = { codec, optimizeForLatency: true };
   const read = packetReader(response.body.getReader());
   let decoder;
@@ -130,7 +131,7 @@ async function watch(id, signal) {
             if (canvas.width !== width || canvas.height !== height) {
               canvas.width = width;
               canvas.height = height;
-              byId("format").textContent = width + " × " + height + "  ·  " + label;
+              byId("format").textContent = width + " × " + height + "  ·  " + label + "  ·  " + backend;
               byId("state").className = "live";
               byId("state").textContent = "Live";
               byId("placeholder").hidden = true;

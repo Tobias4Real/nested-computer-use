@@ -31,7 +31,10 @@ The client build produces `build/ncu-preview`, the Rust/libadwaita manager and
 standalone viewer. GTK >= 4.14, libadwaita >= 1.4 and Rust >= 1.85 are required.
 Cargo uses the committed lockfile and pinned toolchain. The direct crates are
 GTK, libadwaita, serde_json and libc. GLib/GIO come through GTK's re-exports.
-The optional web viewer also uses FFmpeg at runtime.
+The client links the system Vulkan loader. Building requires Vulkan headers
+with `VK_KHR_video_encode_av1` and `VK_KHR_video_encode_h264`. The bundled
+compute shader is precompiled, so normal builds need no shader compiler.
+Only the optional VA-API and CPU web backends use FFmpeg at runtime.
 
 ```bash
 ./ncu manager
@@ -165,6 +168,8 @@ MCP clients. It works without a host Wayland display.
 ./ncu web --listen 127.0.0.1:0        # Choose a free loopback port
 ./ncu web --codec av1                 # Require hardware AV1
 ./ncu web --codec h264                # Require hardware H.264
+./ncu web --vulkan                    # Require direct Vulkan Video, no FFmpeg
+./ncu web --vaapi                     # Force the FFmpeg VA-API path
 ./ncu web --software                  # Opt into CPU encoding, still preferring AV1
 ```
 
@@ -186,32 +191,39 @@ viewer across web tabs, the native manager and standalone previews. Close
 the competing preview and retry if the slot is busy. Ctrl+C stops the web
 server and leaves the sessions running.
 
-With `--codec auto` (the default), the browser reports which codecs WebCodecs
-can decode. The server prefers AV1 and tries H.264 if the browser lacks AV1
-or the AV1 encoder fails to produce the first frame. The footer shows the
-negotiated codec. Each stream keeps that codec until disconnect, including
-across desktop resizes. Retry a failed stream to negotiate again. Forcing
-`--codec av1` or `--codec h264` disables fallback.
+With `--codec auto` (the default), NCU tries the browser's supported codecs
+in AV1, H.264 order on Vulkan Video first. If neither produces a first frame
+or DMA-BUF capture is unavailable, NCU tries the same codecs with FFmpeg
+and VA-API. Select `--codec av1` or `--codec h264` to restrict the codec.
+The backend options above are mutually exclusive and can be combined with
+either codec. CPU encoding always requires `--software`. The footer shows the
+negotiated codec and backend. Both stay fixed across resizes. Retry a failed
+stream to renegotiate.
 
-Hardware encoding uses VA-API on the session's render node. CPU encoding
-requires explicit `--software`, which can be combined with either codec.
-Check `ffmpeg -hide_banner -encoders` for the encoders available on PATH.
+The direct path needs a Vulkan 1.3 device on the session's render node with
+the selected Vulkan Video encode extension, NV12 support and linear RGB
+DMA-BUF sharing. Rust manages Wayland capture, synchronization with the
+compositor, streaming and encoder lifetime. The native backend in
+`rust/ncu-viewer/src/web/vulkan/` calls the Vulkan API directly. A compute
+shader converts the shared buffer to limited-range BT.709 NV12, padding
+edges on the GPU. A GPU copy fills the encoder image. Only compressed
+packets are read back for HTTP. The encoder uses constant quantization,
+one reference frame and no frame reordering. To regenerate the embedded
+shader after editing it, run `glslc -O nv12.comp -o nv12.spv` in that directory.
 
-| Codec | Default hardware encoder | With `--software` |
-| --- | --- | --- |
-| AV1 | `av1_vaapi` | `libaom-av1` |
-| H.264 | `h264_vaapi` | `libx264` |
+FFmpeg backends use shared-memory capture. VA-API needs `av1_vaapi` or
+`h264_vaapi`, and CPU encoding needs `libaom-av1` or `libx264`. FFmpeg H.264
+also requires `-stats_mux_pre` and `-stats_mux_pre_fmt` for frame boundaries.
 
-H.264 also requires FFmpeg's `-stats_mux_pre` and `-stats_mux_pre_fmt` options
-to identify frame boundaries. The server uses the private Wayland screencopy
-endpoint and a reusable shared-memory buffer. Frames are captured on damage at
-up to 30 FPS, converted to 4:2:0 and streamed as length-prefixed packets over
-HTTP. Bandwidth does not adapt to network conditions. The web viewer exposes
-no input, clipboard, audio or session management API for changing session state.
+All backends capture on damage at up to 30 FPS with one outstanding frame.
+Bandwidth does not adapt to network conditions. The web viewer exposes no
+input, clipboard, audio or session management API for changing session state.
 
-Run `/usr/bin/python3 tests/web_manager.py` to test both software encoders and
-automatic fallback. Append `--vaapi` for hardware encoding or `--codec av1`
-or `--codec h264` to test a single codec. Tests use a disposable broker.
+Run `/usr/bin/python3 tests/web_manager.py` for software integration tests.
+Append `--vulkan` or `--vaapi` to test hardware, and optionally `--codec av1`
+or `--codec h264` to test a single codec. Tests use a disposable broker and
+FFmpeg as an independent decoder. The Vulkan test blocks FFmpeg in the server
+and checks decoded colors across a keyframe boundary.
 
 ### Session lifecycle and routing
 

@@ -160,27 +160,7 @@ impl CaptureState {
             &modifiers,
         )?;
         a.gpu_texture(display, None)?;
-        self.params = zwp_linux_dmabuf_v1_create_params(session.dmabuf);
-        let modifier = gbm_bo_get_modifier(a.bo);
-        for (i, fd) in a.fds.iter().enumerate() {
-            zwp_linux_buffer_params_v1_add(
-                self.params,
-                fd.as_raw_fd(),
-                i as u32,
-                gbm_bo_get_offset(a.bo, i as i32),
-                gbm_bo_get_stride_for_plane(a.bo, i as i32),
-                (modifier >> 32) as u32,
-                modifier as u32,
-            );
-        }
-        zwp_linux_buffer_params_v1_listen(self.params, &session.events);
-        zwp_linux_buffer_params_v1_create(
-            self.params,
-            a.width as i32,
-            a.height as i32,
-            a.format,
-            0,
-        );
+        self.params = a.create_buffer(session.dmabuf, &session.events);
         Some(a)
     }
 }

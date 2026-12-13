@@ -44,6 +44,24 @@ fn main() {
             .success());
         objects.push(object);
     }
+    let video = out.join("video.o");
+    assert!(Command::new("cc")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-fPIC",
+            "-Wall",
+            "-Wextra",
+            "-c",
+            "src/web/vulkan/video.c",
+            "-o"
+        ])
+        .arg(&video)
+        .status()
+        .unwrap()
+        .success());
+    objects.push(video);
+    println!("cargo:rerun-if-changed=src/web/vulkan");
     // Recreate the archive so removed XML files cannot leave stale members.
     let archive = out.join("libncu_protocols.a");
     if archive.exists() {
@@ -58,7 +76,7 @@ fn main() {
         .success());
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=ncu_protocols");
-    for lib in ["wayland-client", "xkbcommon", "gbm"] {
+    for lib in ["wayland-client", "xkbcommon", "gbm", "vulkan"] {
         println!("cargo:rustc-link-lib={lib}");
     }
     for path in [

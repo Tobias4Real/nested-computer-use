@@ -1,0 +1,39 @@
+// Regenerate with glslc -O nv12.comp -o nv12.spv
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) readonly buffer Source { uint pixels[]; };
+layout(binding=1) writeonly buffer Destination { uint nv12[]; };
+layout(push_constant) uniform Geometry {
+    uint width, height, stride, pitch, rows, rgba, inverted;
+};
+
+vec3 rgb(uint x, uint y) {
+    y = min(y, height - 1);
+    if (inverted != 0) y = height - 1 - y;
+    vec3 c = unpackUnorm4x8(pixels[y * stride + min(x, width - 1)]).rgb;
+    return rgba != 0 ? c : c.bgr;
+}
+
+// Each invocation owns 4x2 pixels, including two complete chroma pairs.
+// Replicate the edges into codec padding. BT.709, limited range.
+void main() {
+    uint x = gl_GlobalInvocationID.x * 4, y = gl_GlobalInvocationID.y * 2;
+    if (x >= pitch || y >= rows) return;
+    vec4 uv;
+    for (uint j = 0; j < 2; j++) {
+        vec4 luma;
+        for (uint i = 0; i < 4; i++) {
+            vec3 c = rgb(x + i, y + j);
+            float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            luma[i] = 16.0 + 219.0 * l;
+            if (j == 0 && i % 2 == 0) {
+                vec3 avg = (c + rgb(x+i+1,y) + rgb(x+i,y+1) + rgb(x+i+1,y+1)) * 0.25;
+                float a = dot(avg, vec3(0.2126, 0.7152, 0.0722));
+                uv[i] = 128.0 + (avg.b-a) * (112.0 / 0.9278);
+                uv[i+1] = 128.0 + (avg.r-a) * (112.0 / 0.7874);
+            }
+        }
+        nv12[((y+j)*pitch+x)/4] = packUnorm4x8(luma / 255.0);
+    }
+    nv12[((rows+y/2)*pitch+x)/4] = packUnorm4x8(uv / 255.0);
+}

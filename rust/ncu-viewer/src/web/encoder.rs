@@ -228,20 +228,29 @@ impl Encoder {
             }
             Codec::H264 => h264_size(&mut read)?,
         };
-        if !(1..=32 * 1024 * 1024).contains(&size) {
-            return Err(Error::other("Invalid encoded packet size"));
-        }
-        // Wire record: payload length, visible width and height (little
-        // endian), decoder reset flag, then one complete encoded frame.
-        self.packet.resize(9 + size, 0);
-        self.packet[..4].copy_from_slice(&(size as u32).to_le_bytes());
-        self.packet[4..6].copy_from_slice(&(self.format.width as u16).to_le_bytes());
-        self.packet[6..8].copy_from_slice(&(self.format.height as u16).to_le_bytes());
-        self.packet[8] = self.first.into();
-        read(&mut self.packet[9..])?;
+        read(packet(&mut self.packet, self.format, self.first, size)?)?;
         self.first = false;
         Ok(&self.packet)
     }
+}
+
+pub(super) fn packet(
+    buf: &mut Vec<u8>,
+    format: Format,
+    reset: bool,
+    size: usize,
+) -> io::Result<&mut [u8]> {
+    if !(1..=32 * 1024 * 1024).contains(&size) {
+        return Err(Error::other("Invalid encoded packet size"));
+    }
+    // Wire record: payload length, visible width and height (little
+    // endian), decoder reset flag, then one complete encoded frame.
+    buf.resize(9 + size, 0);
+    buf[..4].copy_from_slice(&(size as u32).to_le_bytes());
+    buf[4..6].copy_from_slice(&(format.width as u16).to_le_bytes());
+    buf[6..8].copy_from_slice(&(format.height as u16).to_le_bytes());
+    buf[8] = reset.into();
+    Ok(&mut buf[9..])
 }
 
 impl Drop for Encoder {

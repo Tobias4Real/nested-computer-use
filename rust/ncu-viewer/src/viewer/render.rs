@@ -275,3 +275,30 @@ impl Allocation {
         .upcast()
     }
 }
+
+impl Allocation {
+    pub unsafe fn create_buffer(&self, dmabuf: *mut Proxy, events: &Events) -> *mut Proxy {
+        let params = zwp_linux_dmabuf_v1_create_params(dmabuf);
+        let modifier = gbm_bo_get_modifier(self.bo);
+        for (i, fd) in self.fds.iter().enumerate() {
+            zwp_linux_buffer_params_v1_add(
+                params,
+                fd.as_raw_fd(),
+                i as u32,
+                gbm_bo_get_offset(self.bo, i as i32),
+                gbm_bo_get_stride_for_plane(self.bo, i as i32),
+                (modifier >> 32) as u32,
+                modifier as u32,
+            );
+        }
+        zwp_linux_buffer_params_v1_listen(params, events);
+        zwp_linux_buffer_params_v1_create(
+            params,
+            self.width as i32,
+            self.height as i32,
+            self.format,
+            0,
+        );
+        params
+    }
+}

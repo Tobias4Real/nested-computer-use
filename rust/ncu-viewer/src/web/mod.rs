@@ -1,6 +1,7 @@
 //! Loopback-only, one GET per connection. The browser never supplies a broker
 //! request, filesystem path, launch command or encoder option.
 mod encoder;
+mod vulkan;
 use crate::{model, viewer::stream::Capture};
 use encoder::{Codec, Encoder};
 use serde_json::{json, Value};
@@ -17,12 +18,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, PartialEq)]
+enum Backend {
+    Auto,
+    Vulkan,
+    Vaapi,
+    Software,
+}
+
 struct Server {
     broker: String,
     host: String,
     token: String,
     codecs: &'static [Codec],
-    software: bool,
+    backend: Backend,
 }
 
 pub fn serve(broker: &str, listen: &str, codec: &str, backend: &str) -> io::Result<()> {
@@ -58,7 +67,13 @@ pub fn serve(broker: &str, listen: &str, codec: &str, backend: &str) -> io::Resu
         host,
         token,
         codecs,
-        software: backend == "software",
+        backend: match backend {
+            "auto" => Backend::Auto,
+            "vulkan" => Backend::Vulkan,
+            "vaapi" => Backend::Vaapi,
+            "software" => Backend::Software,
+            _ => return Err(Error::other("Unknown web backend")),
+        },
     });
     for client in listener.incoming() {
         let client = match client {
@@ -117,6 +132,9 @@ fn wait(peer: &TcpStream, fd: RawFd, events: i16, deadline: Option<Instant>) -> 
         if fds[0].revents != 0 {
             return Err(io::ErrorKind::ConnectionReset.into());
         }
+        if fds[1].revents & events == 0 {
+            return Err(Error::other("Stream descriptor unavailable"));
+        }
         return Ok(());
     }
 }
@@ -125,7 +143,7 @@ fn headers(
     client: &mut TcpStream,
     status: &str,
     mime: &str,
-    codec: Option<Codec>,
+    stream: Option<(Codec, &str)>,
 ) -> io::Result<()> {
     write!(client, "HTTP/1.1 {status}\r\n\
         Connection: close\r\n\
@@ -135,8 +153,12 @@ fn headers(
         Referrer-Policy: no-referrer\r\n\
         Cross-Origin-Resource-Policy: same-origin\r\n\
         Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'\r\n")?;
-    if let Some(codec) = codec {
-        write!(client, "X-NCU-Codec: {}\r\n", codec.name())?;
+    if let Some((codec, backend)) = stream {
+        write!(
+            client,
+            "X-NCU-Codec: {}\r\nX-NCU-Backend: {backend}\r\n",
+            codec.name()
+        )?;
     }
     client.write_all(b"\r\n")
 }
@@ -291,7 +313,13 @@ impl Server {
         let Ok(manifest) = self.manifest(id) else {
             return reject(&mut client, "404 Not Found", "Session unavailable.");
         };
-        let mut capture = match Capture::connect(model::text(&manifest, "preview_socket")) {
+        let node = model::text(&manifest, "render_node");
+        let gpu = matches!(self.backend, Backend::Auto | Backend::Vulkan);
+        let software = self.backend == Backend::Software;
+        let mut capture = match Capture::connect(
+            model::text(&manifest, "preview_socket"),
+            gpu.then_some(node),
+        ) {
             Ok(capture) => capture,
             Err(_) => {
                 return reject(
@@ -301,13 +329,25 @@ impl Server {
                 )
             }
         };
+        if self.backend == Backend::Vulkan {
+            capture.require_dma();
+        }
         let mut encoder: Option<Encoder> = None;
+        let mut direct = None;
+        let initial = (codec, candidates.clone());
         let mut started = false;
-        loop {
+        'capture: loop {
             let next = Instant::now() + Duration::from_secs_f64(1.0 / 30.0);
             let frame =
                 match capture.next(|fd, deadline| wait(&client, fd, libc::POLLIN, deadline)) {
                     Ok(frame) => frame,
+                    Err(e) if !started && e.kind() == io::ErrorKind::Unsupported => {
+                        return reject(
+                            &mut client,
+                            "503 Service Unavailable",
+                            "Linear DMA-BUF capture unavailable for Vulkan Video.",
+                        )
+                    }
                     Err(_) if !started => return reject(
                         &mut client,
                         "409 Conflict",
@@ -318,26 +358,33 @@ impl Server {
             // Negotiate before committing the response. A failed encoder
             // can retry the same frame without reacquiring the preview slot.
             let packet = loop {
-                match Encoder::packet(
-                    &mut encoder,
-                    &client,
-                    &frame,
-                    codec,
-                    model::text(&manifest, "render_node"),
-                    self.software,
-                ) {
+                let result = if frame.dma.is_some() {
+                    vulkan::Vulkan::packet(&mut direct, &client, &frame, codec, node)
+                } else {
+                    direct.take();
+                    Encoder::packet(&mut encoder, &client, &frame, codec, node, software)
+                };
+                match result {
                     Ok(packet) => break packet,
                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
                     Err(e) if !started => {
-                        eprintln!("ncu web: {} failed: {e}", codec.encoder(self.software));
+                        eprintln!("ncu web: {} failed: {e}", codec.name());
                         if let Some(next) = candidates.next() {
                             codec = next;
                             continue;
                         }
+                        if frame.dma.is_some() && self.backend == Backend::Auto {
+                            direct.take();
+                            capture.use_shm();
+                            (codec, candidates) = initial.clone();
+                            continue 'capture;
+                        }
                         return reject(
                             &mut client,
                             "503 Service Unavailable",
-                            if self.software {
+                            if self.backend == Backend::Vulkan {
+                                "Direct Vulkan Video requires linear DMA-BUF capture and a compatible encoder."
+                            } else if software {
                                 "Software encoding failed. Check the FFmpeg encoders for the selected codecs."
                             } else {
                                 "Hardware encoding failed. Check FFmpeg and VA-API or start ncu web --software."
@@ -348,11 +395,20 @@ impl Server {
                 }
             };
             if !started {
+                let backend = if frame.dma.is_some() {
+                    // Once advertised, keep the same backend across resizes.
+                    capture.require_dma();
+                    "vulkan"
+                } else if software {
+                    "software"
+                } else {
+                    "vaapi"
+                };
                 headers(
                     &mut client,
                     "200 OK",
                     "application/octet-stream",
-                    Some(codec),
+                    Some((codec, backend)),
                 )?;
                 started = true;
             }

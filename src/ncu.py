@@ -46,7 +46,14 @@ def main():
     web.add_argument("--listen", default="127.0.0.1:8080", help="Loopback IP:port (default 127.0.0.1:8080)")
     web.add_argument("--codec", choices=["auto", "av1", "h264"], default="auto",
                      help="Prefer AV1 with H.264 fallback (auto), or require a specific codec")
-    web.add_argument("--software", action="store_true", help="Use CPU encoding (libaom-av1 or libx264)")
+    backend = web.add_mutually_exclusive_group()
+    backend.add_argument("--vulkan", dest="backend", action="store_const", const="vulkan",
+                         help="Require direct Vulkan Video and DMA-BUF capture")
+    backend.add_argument("--vaapi", dest="backend", action="store_const", const="vaapi",
+                         help="Use FFmpeg with VA-API")
+    backend.add_argument("--software", dest="backend", action="store_const", const="software",
+                         help="Use CPU encoding (libaom-av1 or libx264)")
+    web.set_defaults(backend="auto")
     sub.add_parser("sessions")
     config = sub.add_parser("broker-config")
     config.add_argument("--limit", type=int)
@@ -99,7 +106,7 @@ def main():
         ensure_broker()
         binary = str(preview_binary())
         os.execv(binary, [binary, "--web", str(broker_dir() / "broker.sock"), a.listen, a.codec,
-                          "software" if a.software else "vaapi"])
+                          a.backend])
     elif a.cmd == "_broker":
         from broker import serve_broker
         serve_broker()

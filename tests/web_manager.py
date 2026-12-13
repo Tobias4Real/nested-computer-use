@@ -46,20 +46,50 @@ def frame(stream):
 def decode(stream, expected, count=1, codec=None):
     codec = codec or preferred
     assert stream.getheader("X-NCU-Codec") == codec, stream.getheaders()
+    assert stream.getheader("X-NCU-Backend") == expected_backend, stream.getheaders()
     packets = []
     for index in range(count):
         dims, reset, data = frame(stream)
         assert dims == expected and reset == (index == 0), (dims, reset)
         packets.append(data)
+    if options.vulkan and codec == "h264" and count > 60:
+        # Without explicit reorder limits WebCodecs buffers pictures, drains
+        # them at each IDR, then pauses while the decoder queue fills again.
+        for keyframe in (packets[0], packets[60]):
+            trace = subprocess.run(
+                ["ffmpeg", "-v", "info", "-f", "h264", "-i", "pipe:0", "-c:v", "copy",
+                 "-bsf:v", "trace_headers", "-f", "null", "-"],
+                input=keyframe, stderr=subprocess.PIPE, timeout=8, check=True,
+            ).stderr.splitlines()
+            for field, value in [(b"max_num_reorder_frames", b"0"), (b"max_dec_frame_buffering", b"1")]:
+                assert any(field in line and line.endswith(b"= " + value) for line in trace), field
     demuxer = "obu" if codec == "av1" else "h264"
-    subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-f", demuxer, "-i", "pipe:0",
-                    "-f", "null", "-"], input=b"".join(packets), timeout=8, check=True)
+    command = ["ffmpeg", "-v", "error", "-xerror", "-f", demuxer, "-i", "pipe:0"]
+    if options.vulkan and count > 1:
+        # Decode through the next keyframe. Sample the animated fixture after
+        # resize/padding and allow the narrow white bar to cover one sample.
+        command.extend(["-vf", f"select=eq(n\\,{count-1}),scale=16:16", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-"])
+    else:
+        command.extend(["-f", "null", "-"])
+    pixels = subprocess.check_output(command, input=b"".join(packets), timeout=12)
+    if options.vulkan and count > 1:
+        assert len(pixels) == 16*16*3, len(pixels)
+        for x, y, color in [(3, 5, (255,0,0)), (11, 5, (0,255,0)),
+                            (3, 12, (0,0,255)), (11, 12, (255,255,0))]:
+            offset = 3*(16*y+x)
+            samples = [pixels[offset+i:offset+i+3] for i in (0, 3, 6)]
+            assert any(max(abs(a-b) for a,b in zip(sample,color)) < 45
+                       for sample in samples), (codec, color, samples)
 
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--vaapi", action="store_true", help="Exercise hardware encoders")
+backend = parser.add_mutually_exclusive_group()
+backend.add_argument("--vaapi", action="store_true", help="Exercise FFmpeg VA-API encoders")
+backend.add_argument("--vulkan", action="store_true", help="Require direct Vulkan Video")
 parser.add_argument("--codec", choices=["auto", "av1", "h264"], default="auto")
 options = parser.parse_args()
+expected_backend = "vulkan" if options.vulkan else "vaapi" if options.vaapi else "software"
 preferred = "h264" if options.codec == "h264" else "av1"
 with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
     os.environ.update(NCU_STATE_DIR=directory + "/state", NCU_BROKER_DIR=directory + "/broker")
@@ -69,11 +99,15 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
         command = [str(ROOT / "ncu"), "web", "--listen"]
         denied = subprocess.run([*command, "0.0.0.0:0"], timeout=8, capture_output=True)
         assert denied.returncode and b"loopback" in denied.stderr
-        flags = [] if options.vaapi else ["--software"]
+        flags = ["--" + expected_backend]
         if options.codec != "auto":
             flags.extend(["--codec", options.codec])
         # Only the test server sees the temporary encoder override below.
         env = os.environ | {"PATH": directory + os.pathsep + os.environ["PATH"]}
+        if options.vulkan:
+            override = Path(directory) / "ffmpeg"
+            override.write_text('#!/bin/sh\ntouch "$(dirname "$0")/ffmpeg-called"\nexit 1\n')
+            override.chmod(0o700)
         server = subprocess.Popen([*command, "127.0.0.1:0", *flags],
                                   stdout=subprocess.PIPE, text=True, env=env)
         assert select.select([server.stdout], [], [], 8)[0]
@@ -100,7 +134,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
         incompatible = {"auto": "unknown", "av1": "h264", "h264": "av1"}[options.codec]
         get("/stream/" + first, 406, **{"X-NCU-Codecs": incompatible}).close()
         with get("/stream/" + first, **{"X-NCU-Codecs": "h264, av1"}) as stream:
-            decode(stream, (800, 600), count=5)
+            decode(stream, (800, 600), count=65 if options.vulkan else 5)
             get("/stream/" + first, 409).close()
             after = call("get_session", session_id=first)
             for key in ["attention", "epoch", "mode", "held_input"]:
@@ -122,7 +156,8 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
             decode(stream, (900, 600))
         if options.codec == "auto":
             with get("/stream/" + first, **{"X-NCU-Codecs": "h264"}) as stream:
-                decode(stream, (803, 603), count=5, codec="h264")
+                decode(stream, (803, 603), count=65 if options.vulkan else 5, codec="h264")
+        if options.codec == "auto" and not options.vulkan:
             # Make AV1 initialization fail on an idle desktop. The same first
             # frame must reach the real H.264 encoder on the selected backend.
             override = Path(directory) / "ffmpeg"
@@ -141,6 +176,7 @@ os.execv({shutil.which("ffmpeg")!r}, sys.argv)
         call("stop_session", session_id=second)
         get("/stream/" + second, 404).close()
         assert [row["id"] for row in json.load(get("/sessions"))] == [first]
+        assert not (Path(directory) / "ffmpeg-called").exists()
         print(f"PASS: {options.codec} streaming, codec negotiation, contention, ownership, resize, switching and stop")
     finally:
         if server and server.poll() is None:

@@ -1,13 +1,18 @@
 //! Single-threaded, capture-only connection to the private session display.
 //! No GTK initialization, input globals, control object or agent observations.
-use super::{ffi::*, protocol::*, render::Allocation};
+use super::{
+    ffi::*,
+    protocol::*,
+    render::{Allocation, Device},
+};
 use std::{
     io::{self, Error},
     os::{
-        fd::{IntoRawFd, RawFd},
+        fd::{BorrowedFd, IntoRawFd, RawFd},
         unix::net::UnixStream,
     },
     ptr::null_mut,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -17,6 +22,12 @@ pub(crate) struct Capture {
     manager: *mut Proxy,
     output: *mut Proxy,
     shm: *mut Proxy,
+    dmabuf: *mut Proxy,
+    params: *mut Proxy,
+    device: Option<Rc<Device>>,
+    require_dma: bool,
+    linear: Vec<u32>,
+    generation: u64,
     events: Box<Events>,
     frame: *mut Proxy,
     buffer: Option<Allocation>,
@@ -33,11 +44,22 @@ pub(crate) struct Format {
 pub(crate) struct Frame<'a> {
     pub format: Format,
     pub stride: usize,
+    pub dma: Option<BorrowedFd<'a>>,
+    pub generation: u64,
     pub pixels: &'a [u8],
 }
 
 impl Capture {
-    pub fn connect(path: &str) -> io::Result<Self> {
+    pub fn require_dma(&mut self) {
+        self.require_dma = true;
+    }
+
+    pub fn use_shm(&mut self) {
+        self.device = None;
+        self.buffer = None;
+    }
+
+    pub fn connect(path: &str, node: Option<&str>) -> io::Result<Self> {
         let socket = UnixStream::connect(path)?;
         unsafe {
             let display = wl_display_connect_to_fd(socket.into_raw_fd());
@@ -54,6 +76,12 @@ impl Capture {
                 manager: null_mut(),
                 output: null_mut(),
                 shm: null_mut(),
+                dmabuf: null_mut(),
+                params: null_mut(),
+                device: node.and_then(Device::open),
+                require_dma: false,
+                linear: Vec::new(),
+                generation: 0,
                 frame: null_mut(),
                 buffer: None,
             })
@@ -69,7 +97,8 @@ impl Capture {
         let mut deadline = Some(Instant::now() + Duration::from_secs(3));
         let mut inverted = false;
         let mut copied = false;
-        let mut offered = false;
+        let mut shm = None;
+        let mut gpu = None;
         // Only this thread dispatches the private display. All event data is
         // copied by the generated listeners before we touch the event queue.
         unsafe {
@@ -99,6 +128,11 @@ impl Capture {
                             interface,
                             version,
                         } => match interface.as_str() {
+                            "zwp_linux_dmabuf_v1" if version >= 3 && self.device.is_some() => {
+                                self.dmabuf =
+                                    bind(object, name, &raw const zwp_linux_dmabuf_v1_interface, 3);
+                                zwp_linux_dmabuf_v1_listen(self.dmabuf, &self.events);
+                            }
                             "wl_shm" => {
                                 self.shm = bind(object, name, &raw const wl_shm_interface, 1)
                             }
@@ -115,39 +149,63 @@ impl Capture {
                             }
                             _ => {}
                         },
+                        ZwpLinuxDmabufV1Modifier {
+                            format,
+                            modifier_hi: 0,
+                            modifier_lo: 0,
+                            ..
+                        } => self.linear.push(format),
                         ZwlrScreencopyFrameV1Buffer {
                             width,
                             height,
                             stride,
                             format,
                             ..
-                        } => {
-                            if !self.buffer.as_ref().is_some_and(|a| {
-                                (a.width, a.height, a.stride, a.format)
-                                    == (width, height, stride, format)
-                            }) {
-                                full_copy = true;
-                                self.buffer =
-                                    Allocation::shm(self.shm, width, height, stride, format);
-                            }
-                            offered = true;
-                        }
+                        } => shm = Some((width, height, stride, format)),
+                        ZwlrScreencopyFrameV1LinuxDmabuf {
+                            width,
+                            height,
+                            format,
+                            ..
+                        } => gpu = Some((width, height, format)),
                         ZwlrScreencopyFrameV1BufferDone { .. } => {
-                            if !offered {
-                                return Err(Error::other("No SHM offer"));
-                            }
-                            let a = self
-                                .buffer
-                                .as_ref()
-                                .ok_or_else(|| Error::other("Unsupported SHM format"))?;
-                            if full_copy {
-                                zwlr_screencopy_frame_v1_copy(self.frame, a.buffer);
+                            if let Some((w, h, f)) = gpu.filter(|(_, _, f)| {
+                                self.device.is_some() && self.linear.contains(f)
+                            }) {
+                                if !self.buffer.as_ref().is_some_and(|a| {
+                                    !a.bo.is_null() && (a.width, a.height, a.format) == (w, h, f)
+                                }) {
+                                    self.buffer = self.linear_buffer(w, h, f);
+                                    if let Some(a) = &self.buffer {
+                                        self.generation += 1;
+                                        self.params = a.create_buffer(self.dmabuf, &self.events);
+                                        full_copy = true;
+                                        continue;
+                                    }
+                                }
                             } else {
-                                zwlr_screencopy_frame_v1_copy_with_damage(self.frame, a.buffer);
-                                // No further damage is perfectly valid. Keep monitoring
-                                // for cancellation even on a completely idle desktop.
-                                deadline = None;
+                                self.device = None;
                             }
+                            if self.buffer.is_none() || self.device.is_none() {
+                                full_copy |= self.prepare_shm(shm)?;
+                            }
+                            self.copy(full_copy);
+                            copied = true;
+                        }
+                        ZwpLinuxBufferParamsV1Created { object, buffer }
+                            if object == self.params =>
+                        {
+                            zwp_linux_buffer_params_v1_destroy(object);
+                            self.params = null_mut();
+                            self.buffer.as_mut().unwrap().buffer = buffer;
+                            self.copy(true);
+                            copied = true;
+                        }
+                        ZwpLinuxBufferParamsV1Failed { object } if object == self.params => {
+                            zwp_linux_buffer_params_v1_destroy(object);
+                            self.params = null_mut();
+                            self.prepare_shm(shm)?;
+                            self.copy(true);
                             copied = true;
                         }
                         ZwlrScreencopyFrameV1Flags { flags, .. } => inverted = flags & 1 != 0,
@@ -162,7 +220,16 @@ impl Capture {
                             self.frame = null_mut();
                             full_copy = true;
                             inverted = false;
-                            offered = false;
+                            if !self.params.is_null() {
+                                zwp_linux_buffer_params_v1_destroy(self.params);
+                                self.params = null_mut();
+                                self.buffer = None;
+                            }
+                            if retries == 0 {
+                                self.use_shm();
+                            }
+                            shm = None;
+                            gpu = None;
                             copied = false;
                             deadline = Some(Instant::now() + Duration::from_secs(3));
                         }
@@ -170,8 +237,8 @@ impl Capture {
                             zwlr_screencopy_frame_v1_destroy(self.frame);
                             self.frame = null_mut();
                             let a = self.buffer.as_ref().unwrap();
-                            // Ready completes the compositor write. The borrow prevents
-                            // another capture into this mapping until encoding finishes.
+                            // The borrow prevents reuse while encoding. DMA-BUF consumers
+                            // also wait for the compositor's implicit writer fence.
                             return Ok(Frame {
                                 format: Format {
                                     width: a.width,
@@ -180,13 +247,71 @@ impl Capture {
                                     inverted,
                                 },
                                 stride: a.stride as usize,
-                                pixels: std::slice::from_raw_parts(a.pixels.cast(), a.size),
+                                generation: self.generation,
+                                dma: a.fds.first().map(std::os::fd::AsFd::as_fd),
+                                pixels: if a.bo.is_null() {
+                                    std::slice::from_raw_parts(a.pixels.cast(), a.size)
+                                } else {
+                                    &[]
+                                },
                             });
                         }
                         _ => {}
                     }
                 }
+                // A damage request can stay pending indefinitely on an idle desktop.
+                if copied && !full_copy {
+                    deadline = None;
+                }
             }
+        }
+    }
+
+    unsafe fn linear_buffer(&self, w: u32, h: u32, f: u32) -> Option<Allocation> {
+        if !(1..=8192).contains(&w)
+            || !(1..=8192).contains(&h)
+            || !matches!(f, 0x34325258 | 0x34325241 | 0x34324258 | 0x34324241)
+        {
+            return None;
+        }
+        let mut a = Allocation::gpu(self.device.clone()?, w, h, f, &[0])?;
+        if a.fds.len() != 1 || gbm_bo_get_modifier(a.bo) != 0 || gbm_bo_get_offset(a.bo, 0) != 0 {
+            return None;
+        }
+        a.stride = gbm_bo_get_stride_for_plane(a.bo, 0);
+        (a.stride >= w * 4
+            && a.stride % 4 == 0
+            && u64::from(a.stride) * u64::from(h) <= 128 * 1024 * 1024)
+            .then_some(a)
+    }
+
+    unsafe fn prepare_shm(&mut self, offer: Option<(u32, u32, u32, u32)>) -> io::Result<bool> {
+        if self.require_dma {
+            return Err(Error::new(
+                io::ErrorKind::Unsupported,
+                "Linear DMA-BUF capture unavailable",
+            ));
+        }
+        self.device = None;
+        let (w, h, stride, f) = offer.ok_or_else(|| Error::other("No SHM offer"))?;
+        if self.buffer.as_ref().is_some_and(|a| {
+            a.bo.is_null() && (a.width, a.height, a.stride, a.format) == (w, h, stride, f)
+        }) {
+            return Ok(false);
+        }
+        self.buffer = Some(
+            Allocation::shm(self.shm, w, h, stride, f)
+                .ok_or_else(|| Error::other("Unsupported SHM format"))?,
+        );
+        Ok(true)
+    }
+
+    unsafe fn copy(&self, full: bool) {
+        let buffer = self.buffer.as_ref().unwrap().buffer;
+        if full {
+            zwlr_screencopy_frame_v1_copy(self.frame, buffer);
+        } else {
+            zwlr_screencopy_frame_v1_copy_with_damage(self.frame, buffer);
         }
     }
 }
@@ -196,6 +321,8 @@ impl Drop for Capture {
         unsafe {
             destroy(&mut self.frame);
             self.buffer.take();
+            destroy(&mut self.params);
+            destroy(&mut self.dmabuf);
             destroy(&mut self.manager);
             destroy(&mut self.output);
             destroy(&mut self.shm);
