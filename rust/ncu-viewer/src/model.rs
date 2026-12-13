@@ -22,6 +22,17 @@ pub fn state(session: &Value) -> &'static str {
         _ => "Unavailable",
     }
 }
+pub fn row(session: &Value) -> [(&str, &'static str); 2] {
+    let style = if text(session, "state") == "failed" {
+        "error"
+    } else if !session["attention"].is_null() {
+        "warning"
+    } else {
+        "dim-label"
+    };
+    [(text(session, "name"), "heading"), (state(session), style)]
+}
+
 /// Each selection invalidates replies from operations on earlier selections,
 /// including switching away and back to the same session.
 #[derive(Default)]
@@ -47,6 +58,21 @@ impl Selection {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn row_ignores_background_changes_but_reflects_attention_and_ownership() {
+        let mut session = json!({"state":"running", "name":"Test", "mode":"agent"});
+        let original = session.clone();
+        session["epoch"] = json!(4);
+        session["windows"] = json!([{"title":"Updated"}]);
+        assert_eq!(row(&session), row(&original));
+        session["mode"] = json!("manual");
+        assert_ne!(row(&session), row(&original));
+        session["attention"] = json!({"message":"Help"});
+        assert_eq!(row(&session)[1], ("Needs you", "warning"));
+        session["state"] = json!("failed");
+        assert_eq!(row(&session)[1], ("Failed", "error"));
+    }
+
     #[test]
     fn terminal_metadata_cannot_reconnect() {
         for state in ["stopped", "cleaned", "stopping", "starting", ""] {

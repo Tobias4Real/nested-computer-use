@@ -1,7 +1,7 @@
 use crate::{
     broker::Broker,
     model::{self, Selection},
-    viewer::Viewer,
+    viewer::{ConnectionState, Viewer},
     Mode, Options,
 };
 use adw::prelude::*;
@@ -41,8 +41,6 @@ pub struct Shell {
     refresh_error: RefCell<Option<String>>,
     closed: Cell<bool>,
     failure: Cell<bool>,
-    connected: Cell<bool>,
-    ever_ready: Cell<bool>,
     updating: Cell<bool>,
     source: RefCell<Option<glib::SourceId>>,
     manifest_cancel: RefCell<Option<gio::Cancellable>>,
@@ -92,26 +90,6 @@ impl Shell {
         let header: adw::HeaderBar = builder.object("header").unwrap();
         header.pack_end(&viewer.clipboard_get);
         header.pack_end(&viewer.clipboard_send);
-        let controls: gtk::Box = builder.object("controls").unwrap();
-        controls.set_visible(false);
-        let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
-            adw::BreakpointConditionLengthType::MaxWidth,
-            600.0,
-            adw::LengthUnit::Sp,
-        ));
-        compact.add_setter(
-            &controls,
-            "orientation",
-            Some(&gtk::Orientation::Vertical.to_value()),
-        );
-        if manager {
-            compact.add_setter(&split, "collapsed", Some(&true.to_value()));
-        }
-        window.add_breakpoint(compact);
-        viewer.label.set_hexpand(true);
-        viewer.label.set_wrap(true);
-        controls.append(&viewer.label);
-
         let stack: gtk::Stack = builder.object("desktop").unwrap();
         stack.add_named(&viewer.picture, Some("desktop"));
         let status = adw::StatusPage::builder()
@@ -218,8 +196,6 @@ impl Shell {
             refresh_error: RefCell::default(),
             closed: Cell::new(false),
             failure: Cell::new(false),
-            connected: Cell::new(false),
-            ever_ready: Cell::new(false),
             updating: Cell::new(false),
             source: RefCell::default(),
             manifest_cancel: RefCell::default(),
@@ -325,63 +301,32 @@ impl Shell {
                 });
             });
         }
+        let weak = Rc::downgrade(&this);
+        this.viewer.on_change(move |state| {
+            if let Some(this) = weak.upgrade() {
+                if !this.closed.get() {
+                    this.connection_changed(state);
+                }
+            }
+        });
         if manager {
             this.update_selection();
             this.refresh();
+            let weak = Rc::downgrade(&this);
+            this.source.replace(Some(glib::timeout_add_local(
+                Duration::from_secs(1),
+                move || {
+                    let Some(this) = weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    this.refresh();
+                    glib::ControlFlow::Continue
+                },
+            )));
         } else if let Mode::Preview { endpoint, id, node } = &options.mode {
             this.viewer.connect(endpoint, id, node)?;
-            this.connected.set(true);
             this.status.set_title("Connecting…");
         }
-        let weak = Rc::downgrade(&this);
-        let mut ticks = 0;
-        this.source.replace(Some(glib::timeout_add_local(
-            Duration::from_millis(100),
-            move || {
-                let Some(this) = weak.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
-                if this.closed.get() {
-                    return glib::ControlFlow::Break;
-                }
-                ticks += 1;
-                if ticks % 10 == 0 && this.broker.is_some() {
-                    this.refresh();
-                }
-                let ready = this.viewer.ready();
-                if this.connected.get() {
-                    if ready {
-                        this.ever_ready.set(true);
-                        this.retry_connection.set_visible(false);
-                        this.viewer.label.set_visible(true);
-                        // Keep picture mapped during initial capture (its frame
-                        // clock schedules capture); reveal it as soon as ready.
-                        if this.stack.visible_child_name().as_deref() != Some("desktop") {
-                            this.stack.set_visible_child_name("desktop");
-                            // Focus once when the selected desktop becomes usable.
-                            // Human ownership resumes input; agent ownership stays
-                            // observational. Refreshes must not steal focus back.
-                            this.viewer.focus_desktop();
-                        }
-                    } else if this.viewer.label.text() != "Connecting…" {
-                        this.viewer.label.set_visible(false);
-                        this.retry_connection.set_visible(
-                            this.broker.is_some() && model::viewable(&this.selected()),
-                        );
-                        this.status.set_title("Viewer unavailable");
-                        this.status.set_description(Some(&this.viewer.label.text()));
-                        this.stack.set_visible_child_name("status");
-                        if this.broker.is_none() {
-                            eprintln!("{}", this.viewer.label.text());
-                            this.failure.set(!this.ever_ready.get());
-                            this.window.close();
-                        }
-                    }
-                }
-                this.update_title();
-                glib::ControlFlow::Continue
-            },
-        )));
         if options.fullscreen {
             this.window.fullscreen();
         }
@@ -390,6 +335,42 @@ impl Shell {
             this.window.minimize();
         }
         Ok(this)
+    }
+    fn connection_changed(&self, state: ConnectionState) {
+        match state {
+            ConnectionState::Disconnected => {} // Selection owns the empty/terminal page.
+            ConnectionState::Connecting => {
+                self.status.set_title("Connecting…");
+                self.status.set_description(None);
+                self.stack.set_visible_child_name("status");
+            }
+            ConnectionState::Ready => {
+                self.retry_connection.set_visible(false);
+                // Map the picture to start its frame clock. A later resize
+                // updates the title without stealing focus from a dialog.
+                if self.stack.visible_child_name().as_deref() != Some("desktop") {
+                    self.stack.set_visible_child_name("desktop");
+                    self.viewer.focus_desktop();
+                }
+            }
+            ConnectionState::Failed {
+                message,
+                during_setup,
+            } => {
+                self.retry_connection
+                    .set_visible(self.broker.is_some() && model::viewable(&self.selected()));
+                self.status.set_title("Viewer unavailable");
+                self.status.set_description(Some(&message));
+                self.stack.set_visible_child_name("status");
+                if self.broker.is_none() {
+                    eprintln!("{message}");
+                    self.failure.set(during_setup);
+                    self.window.close();
+                    return;
+                }
+            }
+        }
+        self.update_title();
     }
     pub fn failed(&self) -> bool {
         self.failure.get()
@@ -462,6 +443,7 @@ impl Shell {
             if id.is_empty() {
                 continue;
             }
+            records.insert(id.to_string(), session.clone());
             if model::terminal(session) {
                 if self
                     .rows
@@ -491,18 +473,12 @@ impl Shell {
                         row
                     })
                     .clone();
+                let presentation = model::row(session);
+                if self.records.borrow().get(id).map(model::row) == Some(presentation) {
+                    continue;
+                }
                 let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-                let state_style = if model::text(session, "state") == "failed" {
-                    "error"
-                } else if !session["attention"].is_null() {
-                    "warning"
-                } else {
-                    "dim-label"
-                };
-                for (value, class) in [
-                    (model::text(session, "name"), "heading"),
-                    (model::state(session), state_style),
-                ] {
+                for (value, class) in presentation {
                     let label = gtk::Label::new(Some(value));
                     label.set_xalign(0.0);
                     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -515,7 +491,6 @@ impl Shell {
                 content.set_margin_end(12);
                 row.set_child(Some(&content));
             }
-            records.insert(id.to_string(), session.clone());
         }
         self.rows.borrow_mut().retain(|id, row| {
             if records.contains_key(id) {
@@ -564,7 +539,6 @@ impl Shell {
         if session.is_null() {
             self.details_dialog.close();
         }
-        self.viewer.label.set_visible(self.viewer.ready());
         let mut lines = Vec::new();
         for (key, label) in [
             ("name", "Name"),
@@ -607,7 +581,6 @@ impl Shell {
         if !model::viewable(&session) {
             self.retry_connection.set_visible(false);
             self.viewer.disconnect();
-            self.connected.set(false);
             self.status.set_title(if session.is_null() {
                 "No session selected"
             } else if model::terminal(&session) {
@@ -615,7 +588,6 @@ impl Shell {
             } else {
                 "Session unavailable"
             });
-            self.viewer.label.set_text(&self.status.title());
             self.status.set_description(None);
             self.stack.set_visible_child_name("status");
         }
@@ -647,13 +619,11 @@ impl Shell {
     fn connect_selected(self: &Rc<Self>) {
         self.details_dialog.close();
         self.retry_connection.set_visible(false);
-        self.viewer.label.set_visible(false);
         self.resolution_dialog.close();
         if let Some(cancel) = self.manifest_cancel.borrow_mut().take() {
             cancel.cancel();
         }
         self.viewer.disconnect();
-        self.connected.set(false);
         let session = self.selected();
         if !model::viewable(&session) {
             return;
@@ -665,9 +635,7 @@ impl Shell {
         let ticket = self.selection.borrow().ticket();
         let cancel = gio::Cancellable::new();
         self.manifest_cancel.replace(Some(cancel.clone()));
-        self.status.set_title("Connecting…");
-        self.status.set_description(None);
-        self.stack.set_visible_child_name("status");
+        self.connection_changed(ConnectionState::Connecting);
         let weak = Rc::downgrade(self);
         gio::File::for_path(model::text(&session, "manifest")).load_contents_async(
             Some(&cancel),
@@ -698,15 +666,11 @@ impl Shell {
                         this.viewer
                             .connect(endpoint, &id, model::text(&manifest, "render_node"))
                     });
-                match result {
-                    Ok(()) => {
-                        this.connected.set(true);
-                    }
-                    Err(error) => {
-                        this.status.set_title("Viewer unavailable");
-                        this.status.set_description(Some(&error));
-                        this.retry_connection.set_visible(true);
-                    }
+                if let Err(message) = result {
+                    this.connection_changed(ConnectionState::Failed {
+                        message,
+                        during_setup: true,
+                    });
                 }
             },
         );

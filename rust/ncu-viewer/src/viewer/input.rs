@@ -74,8 +74,7 @@ impl Core {
         self.window.is_active() && self.picture.has_focus()
     }
     pub(super) fn resume_control(&mut self) {
-        if self.ready
-            && !self.stopped
+        if self.state == ConnectionState::Ready
             && self.mode == 0
             && !self.armed
             && !self.arm_pending
@@ -89,7 +88,7 @@ impl Core {
         }
     }
     pub(super) fn take_control(&mut self) {
-        if self.ready && !self.stopped {
+        if self.state == ConnectionState::Ready {
             unsafe {
                 ncu_control_v1_set_mode(self.control, 0);
             }
@@ -97,7 +96,7 @@ impl Core {
         }
     }
     pub(super) fn return_control(&mut self) {
-        if self.ready && !self.stopped {
+        if self.state == ConnectionState::Ready {
             self.release_control();
             unsafe {
                 ncu_control_v1_set_mode(self.control, 1);

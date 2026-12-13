@@ -22,7 +22,6 @@
               <child type="start"><object class="GtkToggleButton" id="sidebar_toggle"><property name="icon-name">sidebar-show-symbolic</property><property name="tooltip-text">Show sessions</property></object></child>
             </object></child>
             <property name="content"><object class="GtkBox"><property name="orientation">vertical</property>
-              <child><object class="GtkBox" id="controls"><property name="spacing">8</property><property name="margin-start">8</property><property name="margin-end">8</property><property name="margin-top">4</property><property name="margin-bottom">4</property></object></child>
               <child><object class="GtkStack" id="desktop"><property name="vexpand">true</property><property name="hexpand">true</property></object></child>
               <child><object class="GtkBox" id="session_actions"><property name="spacing">8</property><property name="margin-top">8</property><property name="margin-end">8</property><property name="margin-bottom">8</property>
               <child><object class="GtkBox" id="options"><property name="halign">start</property><property name="valign">center</property><property name="spacing">8</property><property name="margin-start">8</property></object></child>

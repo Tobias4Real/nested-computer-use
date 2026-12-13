@@ -22,8 +22,10 @@ No extra async runtime, host Wayland dispatcher or service is introduced.
 ## Ownership and module boundaries
 
 - `shell.rs`: manager/standalone UI, responsive sidebar and controls, status
-  pages, explicit actions and session details. At widths below 600 pixels the
-  controls stack vertically; that breakpoint also collapses the sidebar.
+  pages, explicit actions and session details. The shell reacts to typed
+  connection and size notifications after Wayland dispatch releases its borrow.
+  Only the manager refreshes the broker list every second. Unchanged session
+  rows keep their existing widgets.
 - `model.rs`: selection generations, stale-reply suppression and lifecycle
   eligibility. Terminal sessions cannot reconnect with stale viewability.
 - `broker.rs`: cancellable asynchronous CLI RPCs, bounded deadlines and teardown.

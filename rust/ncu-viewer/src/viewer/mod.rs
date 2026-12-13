@@ -30,10 +30,23 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Ready,
+    Failed { message: String, during_setup: bool },
+}
+
+impl ConnectionState {
+    fn active(&self) -> bool {
+        matches!(self, Self::Connecting | Self::Ready)
+    }
+}
+
 pub struct Viewer {
     core: Rc<RefCell<Core>>,
     pub picture: gtk::Widget,
-    pub label: gtk::Label,
     pub control: gtk::Widget,
     pub clipboard_send: gtk::Button,
     pub clipboard_get: gtk::Button,
@@ -42,7 +55,6 @@ struct Core {
     weak: Weak<RefCell<Core>>,
     window: gtk::Window,
     picture: gtk::Picture,
-    label: gtk::Label,
     control_toggle: gtk::ToggleButton,
     control_label: gtk::Label,
     control_icon: gtk::Image,
@@ -86,9 +98,8 @@ struct Core {
     setup_phase: u32,
     generation: u64,
     cancel: Option<gio::Cancellable>,
-    ready: bool,
-    stopped: bool,
-    failure: Option<String>,
+    state: ConnectionState,
+    on_change: Option<Rc<dyn Fn(ConnectionState)>>,
     device: Option<Rc<Device>>,
     modifiers: Vec<(u32, u64)>,
     slots: [Slot; 3],
@@ -175,7 +186,6 @@ impl Viewer {
             .focusable(true)
             .build();
         picture.update_property(&[gtk::accessible::Property::Label("Session desktop")]);
-        let label = gtk::Label::new(Some("Connecting…"));
         gio::resources_register_include!("icons.gresource").map_err(|e| e.to_string())?;
         gtk::IconTheme::for_display(&gtk::prelude::WidgetExt::display(&window))
             .add_resource_path("/org/ncu/viewer/icons");
@@ -194,7 +204,6 @@ impl Viewer {
                 weak: weak.clone(),
                 window: window.clone(),
                 picture: picture.clone(),
-                label: label.clone(),
                 control_toggle: control_toggle.clone(),
                 control_label: control_label.clone(),
                 control_icon: control_icon.clone(),
@@ -238,9 +247,8 @@ impl Viewer {
                 setup_phase: 0,
                 generation: 0,
                 cancel: None,
-                ready: false,
-                stopped: false,
-                failure: None,
+                state: ConnectionState::Disconnected,
+                on_change: None,
                 device: None,
                 modifiers: Vec::new(),
                 slots: std::array::from_fn(|_| Slot::default()),
@@ -437,7 +445,6 @@ impl Viewer {
         Ok(Self {
             core,
             picture: picture.upcast(),
-            label,
             control: control_toggle.upcast(),
             clipboard_send,
             clipboard_get,
@@ -449,7 +456,7 @@ impl Viewer {
     }
     pub fn desktop_size(&self) -> Option<(u32, u32)> {
         let core = self.core.borrow();
-        (core.ready && core.output_width > 0 && core.output_height > 0)
+        (core.state == ConnectionState::Ready && core.output_width > 0 && core.output_height > 0)
             .then_some((core.output_width, core.output_height))
     }
     pub fn connect(&self, endpoint: &str, id: &str, node: &str) -> Result<(), String> {
@@ -460,34 +467,87 @@ impl Viewer {
         c.disconnect();
         c.session_id = id.into();
         c.device = Device::open(node);
-        c.label.set_text("Connecting…");
-        c.stopped = false;
+        c.state = ConnectionState::Connecting;
+        c.notify_change();
         c.deadline = glib::monotonic_time() + 3_000_000;
         let cancel = gio::Cancellable::new();
         c.cancel = Some(cancel.clone());
         let generation = c.generation;
         let weak = Rc::downgrade(&self.core);
         let client = gio::SocketClient::new();
-        client.connect_async(&gio::UnixSocketAddress::new(std::path::Path::new(endpoint)), Some(&cancel), move |result| {
-            let Some(core)=weak.upgrade() else { return; }; let mut c=core.borrow_mut(); if generation!=c.generation || c.stopped { return; }
-            match result { Ok(connection)=>unsafe { let fd=dup(connection.socket().as_raw_fd()); if fd<0 { c.fail("Cannot duplicate session preview socket"); return; } c.remote=wl_display_connect_to_fd(fd); if c.remote.is_null() { c.fail("Cannot connect to session preview socket"); return; } c.install_source(); c.registry=wl_display_get_registry(c.remote); wl_registry_listen(c.registry,&c.events); c.setup_barrier(); }, Err(error)=>c.fail(&format!("Viewer unavailable: {error}. If another preview is open, close it before retrying.")) }
-        });
+        client.connect_async(
+            &gio::UnixSocketAddress::new(std::path::Path::new(endpoint)),
+            Some(&cancel),
+            move |result| {
+                let Some(core) = weak.upgrade() else { return };
+                let mut c = core.borrow_mut();
+                if generation != c.generation || c.state != ConnectionState::Connecting {
+                    return;
+                }
+                match result {
+                    Ok(connection) => unsafe {
+                        let fd = dup(connection.socket().as_raw_fd());
+                        if fd < 0 {
+                            c.fail("Cannot duplicate session preview socket");
+                            return;
+                        }
+                        c.remote = wl_display_connect_to_fd(fd);
+                        if c.remote.is_null() {
+                            c.fail("Cannot connect to session preview socket");
+                            return;
+                        }
+                        c.install_source();
+                        c.registry = wl_display_get_registry(c.remote);
+                        wl_registry_listen(c.registry, &c.events);
+                        c.setup_barrier();
+                    },
+                    Err(error) => c.fail(&format!("Viewer unavailable: {error}. If another preview is open, close it before retrying.")),
+                }
+            },
+        );
         Ok(())
     }
     pub fn disconnect(&self) {
         self.core.borrow_mut().disconnect();
     }
     pub fn ready(&self) -> bool {
-        let c = self.core.borrow();
-        c.ready && !c.stopped
+        self.core.borrow().state == ConnectionState::Ready
+    }
+    pub fn on_change(&self, callback: impl Fn(ConnectionState) + 'static) {
+        self.core.borrow_mut().on_change = Some(Rc::new(callback));
     }
 }
 impl Core {
+    fn notify_change(&self) {
+        // GTK focus and close handlers can re-enter Core. Deliver only after
+        // releasing the current borrow, and discard replaced connections.
+        let weak = self.weak.clone();
+        let generation = self.generation;
+        let state = self.state.clone();
+        glib::timeout_add_local_once(Duration::ZERO, move || {
+            let Some(core) = weak.upgrade() else { return };
+            let callback = {
+                let mut c = core.borrow_mut();
+                if c.generation != generation || c.state != state {
+                    return;
+                }
+                if matches!(state, ConnectionState::Failed { .. }) {
+                    c.teardown();
+                }
+                c.on_change.clone()
+            };
+            if let Some(callback) = callback {
+                callback(state);
+            }
+        });
+    }
     fn fail(&mut self, message: &str) {
-        if !self.stopped {
-            self.stopped = true;
-            self.failure = Some(message.into());
-            self.label.set_text(message);
+        if self.state.active() {
+            self.state = ConnectionState::Failed {
+                message: message.into(),
+                during_setup: self.state == ConnectionState::Connecting,
+            };
+            self.notify_change();
         }
     }
     fn flush(&mut self) {
@@ -531,19 +591,11 @@ impl Core {
     }
     fn poll(&mut self) {
         self.process_host_events();
-        if self.deadline > 0
-            && !self.ready
-            && !self.stopped
-            && glib::monotonic_time() > self.deadline
-        {
+        if self.state == ConnectionState::Connecting && glib::monotonic_time() > self.deadline {
             self.fail("The connection timed out. Try connecting again.");
         }
         if self.restore_deadline > 0 && glib::monotonic_time() > self.restore_deadline {
             self.release_control();
-        }
-        if let Some(message) = self.failure.take() {
-            self.disconnect();
-            self.label.set_text(&message);
         }
         if glib::monotonic_time() - self.report_time > 1_000_000 {
             self.stats();
@@ -571,7 +623,7 @@ impl Core {
     fn events(&mut self) {
         let events = self.events.0.take();
         for event in events {
-            if self.stopped {
+            if !self.state.active() {
                 if let Event::ExtDataControlDeviceV1DataOffer { id, .. } = event {
                     unsafe { wl_proxy_destroy(id) };
                 }
@@ -608,32 +660,10 @@ impl Core {
                 "Agent has control"
             }
         )));
-        if self.remote.is_null() || self.stopped {
+        if self.remote.is_null() || !self.state.active() {
             self.picture.set_cursor_from_name(Some("default"));
             return;
         }
-        let text = if !self.ready {
-            "Connecting…".into()
-        } else if self.shown_width == 0 {
-            "Connected · waiting for the desktop image…".into()
-        } else {
-            format!(
-                "{} · {} × {} · {}",
-                if self.mode == 0 {
-                    "You have control · F12 to return"
-                } else {
-                    "Agent has control"
-                },
-                self.shown_width,
-                self.shown_height,
-                if self.shown_gpu {
-                    "GPU buffers"
-                } else {
-                    "Shared memory"
-                }
-            )
-        };
-        self.label.set_text(&text);
         self.picture
             .set_cursor_from_name(Some(if self.armed { "none" } else { "default" }));
     }
@@ -649,8 +679,15 @@ impl Core {
         let _ = glib::file_set_contents(path, format!("{data}\n").as_bytes());
     }
     fn disconnect(&mut self) {
+        if self.state == ConnectionState::Disconnected {
+            return;
+        }
+        self.state = ConnectionState::Disconnected;
+        self.teardown();
+        self.notify_change();
+    }
+    fn teardown(&mut self) {
         unsafe {
-            self.stopped = true;
             self.release_control();
             self.picture.set_paintable(None::<&gdk::Texture>);
             self.generation += 1;
@@ -704,7 +741,6 @@ impl Core {
             self.session_id.clear();
             self.device = None;
             self.modifiers.clear();
-            self.ready = false;
             self.setup_phase = 0;
             self.deadline = 0;
             self.mode = 1;
@@ -720,7 +756,6 @@ impl Core {
             self.output_width = 0;
             self.output_height = 0;
             self.output_scale = 1;
-            self.failure = None;
             self.control_toggle.set_sensitive(false);
             self.status();
             self.stats();
@@ -729,7 +764,8 @@ impl Core {
 }
 impl Drop for Core {
     fn drop(&mut self) {
-        self.disconnect();
+        self.state = ConnectionState::Disconnected;
+        self.teardown();
         unsafe {
             destroy(&mut self.host_registry);
             if !self.relative_manager.is_null() {
@@ -880,7 +916,8 @@ impl Core {
                     self.seat,
                 );
                 self.clipboard.connect_device(self.seat, &self.events);
-                self.ready = true;
+                self.state = ConnectionState::Ready;
+                self.notify_change();
                 self.resume_control();
                 self.control_toggle.set_sensitive(true);
                 self.status();
@@ -904,6 +941,9 @@ impl Core {
                     self.output_width = width as u32;
                     self.output_height = height as u32;
                     self.output_generation += 1;
+                    if self.state == ConnectionState::Ready {
+                        self.notify_change();
+                    }
                 }
             }
             WlOutputScale { factor, .. } => self.output_scale = factor.max(1),
@@ -1075,8 +1115,7 @@ impl Core {
     }
     fn tick(&mut self) {
         unsafe {
-            if self.ready
-                && !self.stopped
+            if self.state == ConnectionState::Ready
                 && self.frame.is_null()
                 && self.params.is_null()
                 && !self.output.is_null()
@@ -1194,7 +1233,7 @@ impl Core {
         self.copy_frame();
     }
     unsafe fn copy_frame(&mut self) {
-        if self.stopped || self.frame.is_null() {
+        if !self.state.active() || self.frame.is_null() {
             return;
         }
         let slot = &self.slots[self.writing];
@@ -1278,8 +1317,21 @@ mod interop_tests {
             let viewer = Viewer::new(&window, shm, &adw::ToastOverlay::new()).unwrap();
             window.set_child(Some(&viewer.picture));
             window.present();
+            let changes = Rc::new(RefCell::new(Vec::new()));
+            let observed = changes.clone();
+            let weak = Rc::downgrade(&viewer.core);
+            viewer.on_change(move |state| {
+                // A notification may synchronously trigger GTK focus handlers.
+                assert_eq!(weak.upgrade().unwrap().borrow().state, state);
+                observed.borrow_mut().push(state);
+            });
+            viewer.connect(&endpoint, "cancelled", &node).unwrap();
+            viewer.core.borrow_mut().fail("obsolete");
+            viewer.disconnect();
             viewer.connect(&endpoint, "interop", &node).unwrap();
             spin(&|| viewer.core.borrow().frames >= 6);
+            assert_eq!(changes.borrow().last(), Some(&ConnectionState::Ready));
+            assert!(changes.borrow().iter().all(ConnectionState::active));
             let (texture, leases, device) = {
                 let c = viewer.core.borrow();
                 assert_eq!(c.shown_gpu, !shm);
@@ -1318,7 +1370,19 @@ mod interop_tests {
             spin(&|| viewer.core.borrow().frames >= 3);
             drop(texture);
             spin(&|| leases.iter().all(|lease| !lease.busy()));
+            viewer.core.borrow_mut().fail("lost connection");
+            spin(&|| {
+                matches!(
+                    changes.borrow().last(),
+                    Some(ConnectionState::Failed {
+                        during_setup: false,
+                        ..
+                    })
+                )
+            });
+            assert!(!viewer.ready());
             viewer.disconnect();
+            spin(&|| changes.borrow().last() == Some(&ConnectionState::Disconnected));
             drop(viewer);
             window.destroy();
             if let Some(device) = device {

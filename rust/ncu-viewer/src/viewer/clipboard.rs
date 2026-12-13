@@ -314,8 +314,7 @@ impl Core {
     }
 
     fn clipboard_available(&self) -> bool {
-        self.ready
-            && !self.stopped
+        self.state == ConnectionState::Ready
             && self.mode == 0
             && self.clipboard.return_sync.is_null()
             && !self.clipboard.device.is_null()
