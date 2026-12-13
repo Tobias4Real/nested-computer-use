@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -42,19 +43,24 @@ def frame(stream):
     return (width, height), reset, data
 
 
-def decode(stream, expected, count=1):
+def decode(stream, expected, count=1, codec=None):
+    codec = codec or preferred
+    assert stream.getheader("X-NCU-Codec") == codec, stream.getheaders()
     packets = []
     for index in range(count):
         dims, reset, data = frame(stream)
         assert dims == expected and reset == (index == 0), (dims, reset)
         packets.append(data)
-    subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-f", "obu", "-i", "pipe:0",
+    demuxer = "obu" if codec == "av1" else "h264"
+    subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-f", demuxer, "-i", "pipe:0",
                     "-f", "null", "-"], input=b"".join(packets), timeout=8, check=True)
 
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--vaapi", action="store_true", help="Exercise hardware AV1 instead of libaom")
+parser.add_argument("--vaapi", action="store_true", help="Exercise hardware encoders")
+parser.add_argument("--codec", choices=["auto", "av1", "h264"], default="auto")
 options = parser.parse_args()
+preferred = "h264" if options.codec == "h264" else "av1"
 with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
     os.environ.update(NCU_STATE_DIR=directory + "/state", NCU_BROKER_DIR=directory + "/broker")
     ids = []
@@ -63,8 +69,13 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
         command = [str(ROOT / "ncu"), "web", "--listen"]
         denied = subprocess.run([*command, "0.0.0.0:0"], timeout=8, capture_output=True)
         assert denied.returncode and b"loopback" in denied.stderr
-        server = subprocess.Popen([*command, "127.0.0.1:0", *([] if options.vaapi else ["--software"])],
-                                  stdout=subprocess.PIPE, text=True)
+        flags = [] if options.vaapi else ["--software"]
+        if options.codec != "auto":
+            flags.extend(["--codec", options.codec])
+        # Only the test server sees the temporary encoder override below.
+        env = os.environ | {"PATH": directory + os.pathsep + os.environ["PATH"]}
+        server = subprocess.Popen([*command, "127.0.0.1:0", *flags],
+                                  stdout=subprocess.PIPE, text=True, env=env)
         assert select.select([server.stdout], [], [], 8)[0]
         url = urlsplit(server.stdout.readline().strip())
         assert url.hostname == "127.0.0.1" and len(url.fragment) == 64
@@ -86,7 +97,9 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
         assert not any("manifest" in row or "request_id" in row for row in rows)
         get("/stream/" + first, 401, Authorization="Bearer invalid").close()
         call("launch_app", session_id=first, argv=["/usr/bin/python3", str(ROOT / "tests/preview_fixture.py")])
-        with get("/stream/" + first) as stream:
+        incompatible = {"auto": "unknown", "av1": "h264", "h264": "av1"}[options.codec]
+        get("/stream/" + first, 406, **{"X-NCU-Codecs": incompatible}).close()
+        with get("/stream/" + first, **{"X-NCU-Codecs": "h264, av1"}) as stream:
             decode(stream, (800, 600), count=5)
             get("/stream/" + first, 409).close()
             after = call("get_session", session_id=first)
@@ -107,10 +120,28 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
         # Idle disconnect must free the slot without waiting for desktop damage.
         with get("/stream/" + second) as stream:
             decode(stream, (900, 600))
+        if options.codec == "auto":
+            with get("/stream/" + first, **{"X-NCU-Codecs": "h264"}) as stream:
+                decode(stream, (803, 603), count=5, codec="h264")
+            # Make AV1 initialization fail on an idle desktop. The same first
+            # frame must reach the real H.264 encoder on the selected backend.
+            override = Path(directory) / "ffmpeg"
+            h264 = "h264_vaapi" if options.vaapi else "libx264"
+            override.write_text(f"""#!/usr/bin/python3
+import os, sys
+encoder = sys.argv[sys.argv.index("-c:v") + 1]
+if encoder != {h264!r}:
+    sys.exit(1)
+os.execv({shutil.which("ffmpeg")!r}, sys.argv)
+""")
+            override.chmod(0o700)
+            with get("/stream/" + second) as stream:
+                decode(stream, (900, 600), codec="h264")
+            get("/stream/" + first, 503, **{"X-NCU-Codecs": "av1"}).close()
         call("stop_session", session_id=second)
         get("/stream/" + second, 404).close()
         assert [row["id"] for row in json.load(get("/sessions"))] == [first]
-        print("PASS: authenticated AV1 streaming, contention, ownership, resize, switching and stop")
+        print(f"PASS: {options.codec} streaming, codec negotiation, contention, ownership, resize, switching and stop")
     finally:
         if server and server.poll() is None:
             server.terminate()

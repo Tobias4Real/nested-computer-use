@@ -2,7 +2,7 @@
 //! request, filesystem path, launch command or encoder option.
 mod encoder;
 use crate::{model, viewer::stream::Capture};
-use encoder::Encoder;
+use encoder::{Codec, Encoder};
 use serde_json::{json, Value};
 use std::{
     fs::File,
@@ -21,10 +21,17 @@ struct Server {
     broker: String,
     host: String,
     token: String,
+    codecs: &'static [Codec],
     software: bool,
 }
 
-pub fn serve(broker: &str, listen: &str, codec: &str) -> io::Result<()> {
+pub fn serve(broker: &str, listen: &str, codec: &str, backend: &str) -> io::Result<()> {
+    let codecs: &[Codec] = match codec {
+        "auto" => &[Codec::Av1, Codec::H264],
+        "av1" => &[Codec::Av1],
+        "h264" => &[Codec::H264],
+        _ => return Err(Error::other("Unknown web codec")),
+    };
     let addr: SocketAddr = listen
         .parse()
         .map_err(|_| Error::other("Expected a loopback IP:port"))?;
@@ -50,7 +57,8 @@ pub fn serve(broker: &str, listen: &str, codec: &str) -> io::Result<()> {
         broker: broker.into(),
         host,
         token,
-        software: codec == "software",
+        codecs,
+        software: backend == "software",
     });
     for client in listener.incoming() {
         let client = match client {
@@ -113,7 +121,12 @@ fn wait(peer: &TcpStream, fd: RawFd, events: i16, deadline: Option<Instant>) -> 
     }
 }
 
-fn headers(client: &mut TcpStream, status: &str, mime: &str) -> io::Result<()> {
+fn headers(
+    client: &mut TcpStream,
+    status: &str,
+    mime: &str,
+    codec: Option<Codec>,
+) -> io::Result<()> {
     write!(client, "HTTP/1.1 {status}\r\n\
         Connection: close\r\n\
         Content-Type: {mime}\r\n\
@@ -121,10 +134,14 @@ fn headers(client: &mut TcpStream, status: &str, mime: &str) -> io::Result<()> {
         X-Content-Type-Options: nosniff\r\n\
         Referrer-Policy: no-referrer\r\n\
         Cross-Origin-Resource-Policy: same-origin\r\n\
-        Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'\r\n\r\n")
+        Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'\r\n")?;
+    if let Some(codec) = codec {
+        write!(client, "X-NCU-Codec: {}\r\n", codec.name())?;
+    }
+    client.write_all(b"\r\n")
 }
 fn reject(client: &mut TcpStream, status: &str, message: &str) -> io::Result<()> {
-    headers(client, status, "text/plain; charset=utf-8")?;
+    headers(client, status, "text/plain; charset=utf-8", None)?;
     client.write_all(message.as_bytes())
 }
 
@@ -191,6 +208,7 @@ impl Server {
         };
         let mut host = None;
         let mut auth = None;
+        let mut supported = "av1,h264";
         for line in lines.take_while(|line| !line.is_empty()) {
             let Some((name, value)) = line.split_once(':') else {
                 return reject(&mut client, "400 Bad Request", "Invalid header");
@@ -202,6 +220,7 @@ impl Server {
                         return reject(&mut client, "400 Bad Request", "Duplicate host");
                     }
                 }
+                "x-ncu-codecs" => supported = value,
                 "authorization" => auth = value.strip_prefix("Bearer "),
                 "origin" if value != format!("http://{}", self.host) => {
                     return reject(&mut client, "403 Forbidden", "Wrong origin")
@@ -226,7 +245,7 @@ impl Server {
             _ => None,
         };
         if let Some((mime, bytes)) = asset {
-            headers(&mut client, "200 OK", mime)?;
+            headers(&mut client, "200 OK", mime, None)?;
             return client.write_all(bytes);
         }
         if auth != Some(self.token.as_str()) {
@@ -244,7 +263,7 @@ impl Server {
                     "Cannot reach the session broker.",
                 );
             };
-            headers(&mut client, "200 OK", "application/json")?;
+            headers(&mut client, "200 OK", "application/json", None)?;
             return serde_json::to_writer(client, &sessions).map_err(Error::other);
         }
         let Some(id) = path
@@ -253,10 +272,22 @@ impl Server {
         else {
             return reject(&mut client, "404 Not Found", "Unknown request");
         };
-        self.stream(client, id)
+        self.stream(client, id, supported)
     }
 
-    fn stream(&self, mut client: TcpStream, id: &str) -> io::Result<()> {
+    fn stream(&self, mut client: TcpStream, id: &str, supported: &str) -> io::Result<()> {
+        let mut candidates = self
+            .codecs
+            .iter()
+            .copied()
+            .filter(|codec| supported.split(',').any(|name| name.trim() == codec.name()));
+        let Some(mut codec) = candidates.next() else {
+            return reject(
+                &mut client,
+                "406 Not Acceptable",
+                "This browser cannot decode the configured video codec.",
+            );
+        };
         let Ok(manifest) = self.manifest(id) else {
             return reject(&mut client, "404 Not Found", "Session unavailable.");
         };
@@ -284,31 +315,45 @@ impl Server {
                     ),
                     Err(e) => return Err(e),
                 };
-            let packet = match Encoder::packet(
-                &mut encoder,
-                &client,
-                frame,
-                model::text(&manifest, "render_node"),
-                self.software,
-            ) {
-                Ok(packet) => packet,
-                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
-                Err(e) if !started => {
-                    eprintln!("ncu web: AV1 encoding failed: {e}");
-                    return reject(
-                        &mut client,
-                        "503 Service Unavailable",
-                        if self.software {
-                            "Software encoding failed. Check FFmpeg and libaom-av1."
-                        } else {
-                            "Hardware encoding failed. Check FFmpeg and VA-API or start ncu web --software."
-                        },
-                    );
+            // Negotiate before committing the response. A failed encoder
+            // can retry the same frame without reacquiring the preview slot.
+            let packet = loop {
+                match Encoder::packet(
+                    &mut encoder,
+                    &client,
+                    &frame,
+                    codec,
+                    model::text(&manifest, "render_node"),
+                    self.software,
+                ) {
+                    Ok(packet) => break packet,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
+                    Err(e) if !started => {
+                        eprintln!("ncu web: {} failed: {e}", codec.encoder(self.software));
+                        if let Some(next) = candidates.next() {
+                            codec = next;
+                            continue;
+                        }
+                        return reject(
+                            &mut client,
+                            "503 Service Unavailable",
+                            if self.software {
+                                "Software encoding failed. Check the FFmpeg encoders for the selected codecs."
+                            } else {
+                                "Hardware encoding failed. Check FFmpeg and VA-API or start ncu web --software."
+                            },
+                        );
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             };
             if !started {
-                headers(&mut client, "200 OK", "application/octet-stream")?;
+                headers(
+                    &mut client,
+                    "200 OK",
+                    "application/octet-stream",
+                    Some(codec),
+                )?;
                 started = true;
             }
             client.write_all(packet)?;

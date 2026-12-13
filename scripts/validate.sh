@@ -8,10 +8,15 @@ cargo test --locked --manifest-path rust/Cargo.toml
 /usr/bin/python3 tests/unit.py
 /usr/bin/python3 tests/viewer_interop.py
 /usr/bin/python3 tests/background_sessions.py
-if command -v ffmpeg >/dev/null && ffmpeg -hide_banner -encoders 2>/dev/null | grep -w libaom-av1 >/dev/null; then
+encoders=$(ffmpeg -hide_banner -encoders 2>/dev/null || true)
+if [[ $encoders == *libaom-av1* && $encoders == *"libx264 "* ]]; then
     /usr/bin/python3 tests/web_manager.py
+elif [[ $encoders == *libaom-av1* ]]; then
+    /usr/bin/python3 tests/web_manager.py --codec av1
+elif [[ $encoders == *"libx264 "* ]]; then
+    /usr/bin/python3 tests/web_manager.py --codec h264
 else
-    echo "SKIP: web manager integration requires FFmpeg with libaom-av1"
+    echo "SKIP: web manager integration requires FFmpeg with libaom-av1 or libx264"
 fi
 /usr/bin/python3 tests/input_events.py
 /usr/bin/python3 tests/window_menu.py

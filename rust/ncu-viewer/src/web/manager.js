@@ -11,8 +11,8 @@ if (location.hash) {
   sessionStorage.setItem("token", token);
 }
 
-async function get(path, signal) {
-  const response = await fetch(path, { signal, headers: { Authorization: "Bearer " + token } });
+async function get(path, signal, headers = {}) {
+  const response = await fetch(path, { signal, headers: { ...headers, Authorization: "Bearer " + token } });
   if (!response.ok) throw new Error(await response.text());
   return response;
 }
@@ -85,11 +85,25 @@ function packetReader(reader) {
 }
 
 async function watch(id, signal) {
-  const config = { codec: "av01.0.08M.08", optimizeForLatency: true };
-  if (!window.VideoDecoder || !(await VideoDecoder.isConfigSupported(config)).supported) {
-    throw new Error("This browser needs WebCodecs with AV1 decoding. Try a current Chromium browser.");
+  const codecs = {
+    av1: { label: "AV1", codec: "av01.0.08M.08" },
+    h264: { label: "H.264", codec: "avc1.42E028" }
+  };
+  const supported = [];
+  if (window.VideoDecoder) {
+    for (const [name, { codec }] of Object.entries(codecs)) {
+      const result = await VideoDecoder.isConfigSupported({ codec, optimizeForLatency: true }).catch(() => null);
+      if (result?.supported) supported.push(name);
+    }
   }
-  const response = await get("/stream/" + id, signal);
+  if (!supported.length) {
+    throw new Error("This browser needs WebCodecs with AV1 or H.264 decoding.");
+  }
+  const response = await get("/stream/" + id, signal, { "X-NCU-Codecs": supported.join(",") });
+  const selectedCodec = response.headers.get("X-NCU-Codec");
+  if (!supported.includes(selectedCodec)) throw new Error("Unsupported stream codec.");
+  const { label, codec } = codecs[selectedCodec];
+  const config = { codec, optimizeForLatency: true };
   const read = packetReader(response.body.getReader());
   let decoder;
   signal.addEventListener("abort", () => {
@@ -101,14 +115,14 @@ async function watch(id, signal) {
     const width = header.getUint16(4, true);
     const height = header.getUint16(6, true);
     const reset = header.getUint8(8);
-    if (!length || length > 32 * 1024 * 1024) throw new Error("Invalid AV1 packet.");
+    if (!length || length > 32 * 1024 * 1024) throw new Error("Invalid video packet.");
     const data = await read(length);
     if (signal.aborted) return;
     if (reset) {
       decoder?.close();
       decoder = new VideoDecoder({
         error() {
-          if (!signal.aborted) stop("Unavailable", "The browser could not decode this AV1 stream.", true);
+          if (!signal.aborted) stop("Unavailable", "The browser could not decode this " + label + " stream.", true);
         },
         output(frame) {
           try {
@@ -116,7 +130,7 @@ async function watch(id, signal) {
             if (canvas.width !== width || canvas.height !== height) {
               canvas.width = width;
               canvas.height = height;
-              byId("format").textContent = width + " × " + height + "  ·  AV1";
+              byId("format").textContent = width + " × " + height + "  ·  " + label;
               byId("state").className = "live";
               byId("state").textContent = "Live";
               byId("placeholder").hidden = true;

@@ -57,9 +57,9 @@ impl Options {
 }
 fn main() -> glib::ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if let [flag, broker, listen, codec] = args.as_slice() {
+    if let [flag, broker, listen, codec, backend] = args.as_slice() {
         if flag == "--web" {
-            if let Err(error) = web::serve(broker, listen, codec) {
+            if let Err(error) = web::serve(broker, listen, codec, backend) {
                 eprintln!("ncu web: {error}");
                 return glib::ExitCode::FAILURE;
             }

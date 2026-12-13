@@ -1,4 +1,4 @@
-//! FFmpeg runs only while a desktop is selected. One raw frame in, one IVF
+//! FFmpeg runs only while a desktop is selected. One raw frame in, one encoded
 //! packet out, with no pending work or unbounded queue on a slow connection.
 use super::wait;
 use crate::viewer::stream::{Format, Frame};
@@ -10,7 +10,32 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Codec {
+    Av1,
+    H264,
+}
+
+impl Codec {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Av1 => "av1",
+            Self::H264 => "h264",
+        }
+    }
+
+    pub fn encoder(self, software: bool) -> &'static str {
+        match (self, software) {
+            (Self::Av1, false) => "av1_vaapi",
+            (Self::Av1, true) => "libaom-av1",
+            (Self::H264, false) => "h264_vaapi",
+            (Self::H264, true) => "libx264",
+        }
+    }
+}
+
 pub(super) struct Encoder {
+    codec: Codec,
     child: Child,
     format: Format,
     first: bool,
@@ -21,19 +46,20 @@ impl Encoder {
     pub fn packet<'a>(
         current: &'a mut Option<Self>,
         peer: &TcpStream,
-        frame: Frame<'_>,
+        frame: &Frame<'_>,
+        codec: Codec,
         device: &str,
         software: bool,
     ) -> io::Result<&'a [u8]> {
-        if current.as_ref().map(|e| e.format) != Some(frame.format) {
+        if current.as_ref().map(|e| (e.codec, e.format)) != Some((codec, frame.format)) {
             // Release the previous hardware codec before allocating a new one.
             current.take();
-            *current = Some(Self::new(frame.format, device, software)?);
+            *current = Some(Self::new(frame.format, codec, device, software)?);
         }
         current.as_mut().unwrap().encode(peer, frame)
     }
 
-    fn new(format: Format, device: &str, software: bool) -> io::Result<Self> {
+    fn new(format: Format, codec: Codec, device: &str, software: bool) -> io::Result<Self> {
         let mut command = Command::new("ffmpeg");
         command.args(["-nostdin", "-loglevel", "error"]);
         if !software {
@@ -70,55 +96,71 @@ impl Encoder {
         // WebCodecs assumes BT.709 for untagged AV1. Match the conversion
         // explicitly so saturated UI colors survive either decoder path.
         filters.push_str("scale=out_color_matrix=bt709,");
-        if software {
-            filters.push_str("format=yuv420p");
-            command.args([
-                "-vf",
-                &filters,
-                "-c:v",
-                "libaom-av1",
-                "-usage",
-                "realtime",
-                "-cpu-used",
-                "8",
-                "-lag-in-frames",
-                "0",
-                "-threads",
-                "4",
-                "-row-mt",
-                "1",
-            ]);
+        filters.push_str(if software {
+            "format=yuv420p"
         } else {
-            filters.push_str("format=nv12,hwupload");
-            command.args([
-                "-vf",
-                &filters,
-                "-c:v",
-                "av1_vaapi",
-                "-async_depth",
-                "1",
-                "-bf",
-                "0",
-            ]);
+            "format=nv12,hwupload"
+        });
+        command.args(["-vf", &filters, "-c:v", codec.encoder(software)]);
+        if software {
+            command.args(["-threads", "4"]);
+            match codec {
+                Codec::Av1 => command.args([
+                    "-usage",
+                    "realtime",
+                    "-cpu-used",
+                    "8",
+                    "-lag-in-frames",
+                    "0",
+                    "-row-mt",
+                    "1",
+                ]),
+                Codec::H264 => command.args([
+                    "-profile:v",
+                    "baseline",
+                    "-preset",
+                    "veryfast",
+                    "-tune",
+                    "zerolatency",
+                ]),
+            };
+        } else {
+            command.args(["-async_depth", "1", "-bf", "0"]);
+            if codec == Codec::H264 {
+                command.args(["-profile:v", "constrained_baseline"]);
+            }
         }
-        let child = command
-            .args([
-                "-colorspace",
-                "bt709",
-                "-b:v",
-                "6M",
-                "-g",
-                "60",
-                "-flush_packets",
-                "1",
-                "-f",
-                "ivf",
+        command.args([
+            "-colorspace",
+            "bt709",
+            "-b:v",
+            "6M",
+            "-g",
+            "60",
+            "-flush_packets",
+            "1",
+        ]);
+        match codec {
+            Codec::Av1 => command.args(["-f", "ivf", "pipe:1"]),
+            // Annex B delimits NAL units, not complete frames. Have FFmpeg
+            // prefix each packet with its byte count on the same pipe, before
+            // the raw muxer writes it. No lookahead on a static desktop.
+            Codec::H264 => command.args([
+                "-stats_mux_pre",
                 "pipe:1",
-            ])
+                "-stats_mux_pre_fmt",
+                "{size}",
+                "-f",
+                "h264",
+                "pipe:1",
+            ]),
+        };
+        let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let encoder = Self {
+            codec,
             child,
             format,
             first: true,
@@ -135,7 +177,7 @@ impl Encoder {
         Ok(encoder)
     }
 
-    fn encode(&mut self, peer: &TcpStream, frame: Frame<'_>) -> io::Result<&[u8]> {
+    fn encode(&mut self, peer: &TcpStream, frame: &Frame<'_>) -> io::Result<&[u8]> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let input = self.child.stdin.as_mut().unwrap();
         let row = self.format.width as usize * 4;
@@ -171,23 +213,28 @@ impl Encoder {
             }
             Ok(())
         };
-        if self.first {
-            let mut header = [0; 32];
-            read(&mut header)?;
-            if &header[..4] != b"DKIF" || &header[8..12] != b"AV01" {
-                return Err(Error::other("Expected AV1 in IVF"));
+        let size = match self.codec {
+            Codec::Av1 => {
+                if self.first {
+                    let mut header = [0; 32];
+                    read(&mut header)?;
+                    if &header[..4] != b"DKIF" || &header[8..12] != b"AV01" {
+                        return Err(Error::other("Expected AV1 in IVF"));
+                    }
+                }
+                let mut header = [0; 12];
+                read(&mut header)?;
+                u32::from_le_bytes(header[..4].try_into().unwrap()) as usize
             }
-        }
-        let mut header = [0; 12];
-        read(&mut header)?;
-        let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+            Codec::H264 => h264_size(&mut read)?,
+        };
         if !(1..=32 * 1024 * 1024).contains(&size) {
-            return Err(Error::other("Invalid IVF packet size"));
+            return Err(Error::other("Invalid encoded packet size"));
         }
         // Wire record: payload length, visible width and height (little
-        // endian), decoder reset flag, then one AV1 temporal unit.
+        // endian), decoder reset flag, then one complete encoded frame.
         self.packet.resize(9 + size, 0);
-        self.packet[..4].copy_from_slice(&header[..4]);
+        self.packet[..4].copy_from_slice(&(size as u32).to_le_bytes());
         self.packet[4..6].copy_from_slice(&(self.format.width as u16).to_le_bytes());
         self.packet[6..8].copy_from_slice(&(self.format.height as u16).to_le_bytes());
         self.packet[8] = self.first.into();
@@ -201,5 +248,36 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+// The packet limit is 32 MiB, so allow at most eight decimal digits.
+fn h264_size(mut read: impl FnMut(&mut [u8]) -> io::Result<()>) -> io::Result<usize> {
+    let mut size = 0;
+    for digits in 0..=8 {
+        let mut byte = [0];
+        read(&mut byte)?;
+        match byte[0] {
+            b'\n' if size > 0 => return Ok(size),
+            b'0'..=b'9' if digits < 8 => size = size * 10 + (byte[0] - b'0') as usize,
+            _ => break,
+        }
+    }
+    Err(Error::other("Invalid H.264 packet length"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_h264_length_leaves_the_first_nal_intact() {
+        let mut stream = &b"1234\n\0\0\0\x01\x67"[..];
+        assert_eq!(h264_size(|buf| stream.read_exact(buf)).unwrap(), 1234);
+        assert_eq!(stream, b"\0\0\0\x01\x67");
+        for mut invalid in ["", "12", "\n", "0\n", "-1\n", "1a\n", "000000000\n"].map(str::as_bytes)
+        {
+            assert!(h264_size(|buf| invalid.read_exact(buf)).is_err());
+        }
     }
 }

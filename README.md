@@ -161,13 +161,15 @@ Run the server on the NCU machine, using the same broker environment as your
 MCP clients. It works without a host Wayland display.
 
 ```bash
-./ncu web                             # 127.0.0.1:8080, hardware AV1
+./ncu web                             # 127.0.0.1:8080, prefer AV1 with H.264 fallback
 ./ncu web --listen 127.0.0.1:0        # Choose a free loopback port
-./ncu web --software                  # Use libaom on the CPU
+./ncu web --codec av1                 # Require hardware AV1
+./ncu web --codec h264                # Require hardware H.264
+./ncu web --software                  # Opt into CPU encoding, still preferring AV1
 ```
 
 Open the **complete private URL** printed on startup in a browser with WebCodecs
-AV1 decoding, such as a current Chromium browser. Anyone with that URL and
+support for AV1 or H.264 decoding. Anyone with that URL and
 network access to the listener can view all broker sessions. The page moves the
 random token from the URL fragment into tab storage and sends it in the
 Authorization header. Restarting the server invalidates the URL. The listener
@@ -184,19 +186,32 @@ viewer across web tabs, the native manager and standalone previews. Close
 the competing preview and retry if the slot is busy. Ctrl+C stops the web
 server and leaves the sessions running.
 
-The server uses the session's private Wayland screencopy endpoint, a reusable
-shared-memory buffer and FFmpeg on PATH. The default `av1_vaapi` encoder
-requires AV1 hardware encoding on the session's render node. Check
-`ffmpeg -hide_banner -encoders` for `av1_vaapi` or `libaom-av1`. The latter
-is required for `--software`. The browser still needs AV1 decoding in either
-mode. Frames are captured on damage at up to 30 FPS, converted to 4:2:0
-and streamed as length-prefixed AV1 packets over HTTP. Resizing the desktop
-restarts encoding at the new size. Bandwidth does not adapt to network
-conditions. There is no web input, clipboard, audio or session management API
-for changing session state.
+With `--codec auto` (the default), the browser reports which codecs WebCodecs
+can decode. The server prefers AV1 and tries H.264 if the browser lacks AV1
+or the AV1 encoder fails to produce the first frame. The footer shows the
+negotiated codec. Each stream keeps that codec until disconnect, including
+across desktop resizes. Retry a failed stream to negotiate again. Forcing
+`--codec av1` or `--codec h264` disables fallback.
 
-Run `/usr/bin/python3 tests/web_manager.py` for the software integration test
-or append `--vaapi` to test hardware encoding. Both use a disposable broker.
+Hardware encoding uses VA-API on the session's render node. CPU encoding
+requires explicit `--software`, which can be combined with either codec.
+Check `ffmpeg -hide_banner -encoders` for the encoders available on PATH.
+
+| Codec | Default hardware encoder | With `--software` |
+| --- | --- | --- |
+| AV1 | `av1_vaapi` | `libaom-av1` |
+| H.264 | `h264_vaapi` | `libx264` |
+
+H.264 also requires FFmpeg's `-stats_mux_pre` and `-stats_mux_pre_fmt` options
+to identify frame boundaries. The server uses the private Wayland screencopy
+endpoint and a reusable shared-memory buffer. Frames are captured on damage at
+up to 30 FPS, converted to 4:2:0 and streamed as length-prefixed packets over
+HTTP. Bandwidth does not adapt to network conditions. The web viewer exposes
+no input, clipboard, audio or session management API for changing session state.
+
+Run `/usr/bin/python3 tests/web_manager.py` to test both software encoders and
+automatic fallback. Append `--vaapi` for hardware encoding or `--codec av1`
+or `--codec h264` to test a single codec. Tests use a disposable broker.
 
 ### Session lifecycle and routing
 
