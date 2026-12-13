@@ -2,17 +2,16 @@
 import fcntl
 import json
 import os
-import select
 from pathlib import Path
 import shutil
-import socket
-import socketserver
-import struct
 import subprocess
 import threading
 import time
 import uuid
 
+from session import (ROOT, PROTECTED_APP_ENV, private_dir, process_matches,
+                     read_session, request, start_session, stop_session)
+import transport
 from schemas import BY_NAME, MANAGED_BY_NAME, validate
 
 
@@ -24,37 +23,22 @@ def state_dir():
     return Path(os.environ.get("NCU_STATE_DIR", str(Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "ncu")))
 
 
-def private_dir(path):
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077 or path.is_symlink():
-        raise ValueError(f"Expected a private directory owned by you: {path}")
-
-
 def exchange(payload):
-    from ncu import TOOL_CALL_TIMEOUT_SEC
-    with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(TOOL_CALL_TIMEOUT_SEC + 10)
-        s.connect(str(broker_dir() / "broker.sock"))
-        s.sendall((json.dumps(payload) + "\n").encode())
-        line = s.makefile("rb").readline(32 * 1024 * 1024)
-        if not line:
-            raise RuntimeError("Broker disconnected")
-        r = json.loads(line)
-        if "error" in r:
-            raise RuntimeError(r["error"])
-        return r
+    reply = transport.exchange(broker_dir() / "broker.sock", payload,
+                               transport.TOOL_CALL_TIMEOUT_SEC + 10, "Broker")
+    if "error" in reply:
+        raise RuntimeError(reply["error"])
+    return reply
 
 
 def ensure_broker():
-    from ncu import ROOT
     private_dir(broker_dir())
     private_dir(state_dir())
     # Serialize startup across independently registered MCP clients and the UI.
     with open(broker_dir() / "startup.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            exchange(dict(op="ping"))
-            return
+            return exchange(dict(op="ping"))
         except (OSError, RuntimeError):
             pass
         with open(state_dir() / "broker.log", "ab", buffering=0) as log:
@@ -63,8 +47,7 @@ def ensure_broker():
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             try:
-                exchange(dict(op="ping"))
-                return
+                return exchange(dict(op="ping"))
             except (OSError, RuntimeError):
                 if proc.poll() is not None:
                     break
@@ -73,8 +56,10 @@ def ensure_broker():
 
 
 def broker_request(payload):
-    ensure_broker()
-    return exchange(payload)
+    # A dying broker can still accept a connection. Recover on a harmless
+    # ping, never by replaying a possibly dispatched desktop operation.
+    pong = ensure_broker()
+    return pong if payload.get("op") == "ping" else exchange(payload)
 
 
 def result(value):
@@ -111,92 +96,140 @@ class Registry:
                 raise ValueError("Unknown session_id")
             return self.records[sid]["manifest"]
 
-    def inspect(self, sid):
-        from ncu import request
+    def _transition(self, sid, state, *, expected=None, **changes):
+        """Replace lifecycle records under the lock. A stale probe cannot commit."""
         with self.lock:
-            if sid not in self.records:
-                raise ValueError("Unknown session_id")
-            item = dict(self.records[sid])
-        if item["state"] in ("running", "starting", "stopping", "failed"):
+            current = self.records[sid]
+            if expected is not None and current is not expected:
+                return current
+            old = current["state"]
+            if old == "cleaned" and state != old:
+                return current
+            if old == "stopped" and state not in ("stopped", "cleaned"):
+                return current
+            updated = dict(current, state=state, **changes)
+            if state == "running":
+                updated.pop("error", None)
+                updated.pop("viewable", None)
+            elif state in ("stopped", "cleaned"):
+                updated.update(viewable=False, attention=None)
+            if updated != current:
+                self.records[sid] = updated
+                self.save()
+            return self.records[sid]
+
+    @staticmethod
+    def _probe(record):
+        """Obtain live details without holding the registry lock or changing it."""
+        path = record["manifest"]
+        try:
+            details = request(path, dict(op="status", include_applications=True))
+            if details.get("isError"):
+                raise RuntimeError(details["content"][0]["text"])
+            # Older supervisors ignore include_applications. If the desktop
+            # stopped between calls, discard the earlier window snapshot.
+            if "applications" not in details:
+                apps = request(path, dict(op="applications"))
+                if apps["state"] != "running":
+                    return dict(state=apps["state"], applications=apps)
+                details["applications"] = apps
+            return details
+        except (OSError, RuntimeError, ValueError) as exc:
             try:
-                st = request(item["manifest"], dict(op="status"))
-                if st.get("isError"):
-                    raise RuntimeError(st["content"][0]["text"])
-                item.update(state="running", health="healthy", **st)
-                item["applications"] = request(item["manifest"], dict(op="applications"))
-            except Exception as e:
-                # A pending create is observable, including after a broker restart.
-                pending = item["state"] == "starting" and time.time() - item["created_at"] < 20
-                life_path = Path(item["manifest"]).parent / "lifecycle.json"
-                life = json.loads(life_path.read_text()) if life_path.exists() else {}
-                state = life.get("state") if life.get("state") in ("stopped", "failed") else "starting" if pending else "failed"
-                item.update(state=state, health=state, error=life.get("error", str(e)), viewable=life.get("viewable", False))
-                if state == "failed":
+                life = json.loads((Path(path).parent / "lifecycle.json").read_text())
+            except FileNotFoundError:
+                life = {}
+            if life.get("state") in ("stopped", "failed"):
+                if life["state"] == "failed" and isinstance(exc, RuntimeError):
+                    # Older failed supervisors can still enumerate processes.
                     try:
-                        item["applications"] = request(item["manifest"], dict(op="applications"))
-                    except OSError:
+                        life["applications"] = request(path, dict(op="applications"))
+                    except (OSError, RuntimeError):
                         pass
-        if item["state"] in ("stopped", "cleaned"):
-            item["viewable"] = False
-        item.setdefault("health", item["state"])
+                return life
+            if record["state"] == "starting" and time.time() - record["created_at"] < 20:
+                return dict(state="starting")
+            return dict(state="failed", error=str(exc), viewable=False)
+
+    def inspect(self, sid):
+        while True:
+            with self.lock:
+                if sid not in self.records:
+                    raise ValueError("Unknown session_id")
+                record = self.records[sid]
+                if record["state"] in ("stopped", "cleaned"):
+                    item = dict(self._transition(sid, record["state"]))
+                    break
+            details = self._probe(record)
+            state = details.get("state", "running")
+            changes = {}
+            if state == "failed":
+                changes = dict(error=details.get("error"), viewable=details.get("viewable", False))
+            with self.lock:
+                # A stop, cleanup or another inspection won the race. Never
+                # combine its lifecycle with window data from an older probe.
+                if self.records[sid] is not record:
+                    continue
+                item = dict(self._transition(sid, state, expected=record, **changes))
+                if state not in ("stopped", "cleaned"):
+                    item.update(details)
+                break
+        item["health"] = "healthy" if item["state"] == "running" else item["state"]
         item["status"] = "Needs attention" if item.get("attention") else item["state"]
-        with self.lock:
-            current = self.records.get(sid)
-            if current and current["state"] == "starting" and item["state"] == "running":
-                current["state"] = "running"
-                self.save()
-            elif current and current["state"] not in ("stopped", "cleaned") and item["state"] in ("stopped", "failed"):
-                current.update(state=item["state"], error=item.get("error"), viewable=item.get("viewable", False))
-                self.save()
-            # Repair records written before stop cleared failed-session flags.
-            if current and current["state"] in ("stopped", "cleaned") and current.get("viewable"):
-                current["viewable"] = False
-                self.save()
         return item
 
+    @staticmethod
+    def _reservation(sid, item):
+        return dict(session_id=sid, state=item["state"], manifest=item["manifest"])
+
     def create(self, args):
-        from ncu import start_session
         params = dict(name=args["name"], width=args.get("width", 1280), height=args.get("height", 800),
                       owner=args.get("owner", "agent"), task=args.get("task", ""))
         if not args["request_id"].strip() or not params["name"].strip():
             raise ValueError("name and request_id must be nonempty")
-        # Probe health outside the registry lock; no live RPC ever holds it.
-        with self.lock:
-            ids = list(self.records)
-        for sid in ids:
-            if self.records[sid]["state"] != "cleaned":
-                self.inspect(sid)
-        with self.lock:
-            for sid, item in self.records.items():
-                if item["request_id"] == args["request_id"]:
+        # Only probe unrelated sessions if a stop outside the broker could
+        # free capacity. Recheck reservations and the limit after dropping the lock.
+        refreshed = False
+        while True:
+            with self.lock:
+                existing = next(((sid, r) for sid, r in self.records.items()
+                                 if r["request_id"] == args["request_id"]), None)
+                if existing:
+                    sid, item = existing
                     if item["state"] == "cleaned":
                         raise ValueError("request_id belongs to a cleaned session; use a new request_id")
                     if item["parameters"] != params:
                         raise ValueError("request_id already used with different parameters")
-                    return dict(session_id=sid, state=item["state"], manifest=item["manifest"])
-            if sum(r["state"] not in ("stopped", "cleaned") for r in self.records.values()) >= self.config()["session_limit"]:
-                raise RuntimeError("Session limit reached; stop or clean up an abandoned session")
-            sid = uuid.uuid4().hex
-            runtime = Path("/tmp") / f"ncu-{os.getuid()}-{sid}"
-            item = dict(id=sid, session_id=sid, **params, parameters=params, request_id=args["request_id"],
-                        manifest=str(runtime / "session.json"), state="starting", created_at=time.time(), attention=None)
-            self.records[sid] = item
-            self.save()  # Durable reservation before spawning; retries never create a second desktop.
+                    break
+                active = [sid for sid, r in self.records.items() if r["state"] not in ("stopped", "cleaned")]
+                if len(active) < self.config()["session_limit"]:
+                    sid = uuid.uuid4().hex
+                    runtime = Path("/tmp") / f"ncu-{os.getuid()}-{sid}"
+                    item = dict(id=sid, session_id=sid, **params, parameters=params, request_id=args["request_id"],
+                                manifest=str(runtime / "session.json"), state="starting", created_at=time.time(), attention=None)
+                    self.records[sid] = item
+                    self.save()  # Reserve durably before spawning.
+                    break
+                if refreshed:
+                    raise RuntimeError("Session limit reached; stop or clean up an abandoned session")
+            for sid in active:
+                self.inspect(sid)
+            refreshed = True
+
+        if existing:
+            # After a broker restart no creator may remain to finish the reservation.
+            if item["state"] == "starting":
+                item = self.inspect(sid)
+            return self._reservation(sid, item)
         try:
             start_session("headless", params["width"], params["height"], runtime=runtime,
                           metadata=dict(name=params["name"], owner=params["owner"], task=params["task"], id=sid))
         except Exception as e:
-            with self.lock:
-                item.update(state="failed", error=str(e))
-                self.save()
+            self._transition(sid, "failed", expected=item, error=str(e))
             raise
-        with self.lock:
-            item["state"] = "running"
-            self.save()
-        return dict(session_id=sid, state="running", manifest=item["manifest"])
+        return self._reservation(sid, self._transition(sid, "running", expected=item))
 
     def stop(self, sid, stopped_by=None):
-        from ncu import stop_session
         path = self.path(sid)
         with self.lock:
             if self.records[sid]["state"] in ("stopped", "cleaned"):
@@ -207,13 +240,11 @@ class Registry:
         # available to stop them; never signal a stale manifest PID.
         stop_session(path, allow_missing=True)
         with self.lock:
-            self.records[sid].update(state="stopped", stopped_at=time.time(), stopped_by=stopped_by,
-                                     attention=None, viewable=False)
-            self.save()
+            if "stopped_at" not in self.records[sid]:
+                self._transition(sid, "stopped", stopped_at=time.time(), stopped_by=stopped_by)
         return self.inspect(sid)
 
     def cleanup(self, sid):
-        from ncu import request, read_session
         item = self.inspect(sid)
         if item["state"] == "cleaned":
             return dict(session_id=sid, removed=True)
@@ -242,14 +273,11 @@ class Registry:
         if expected.exists():
             private_dir(expected)
             shutil.rmtree(expected)
-        with self.lock:
-            # Keep the retry key reserved even after explicit artifact cleanup.
-            self.records[sid].update(state="cleaned", cleaned_at=time.time())
-            self.save()
+        # Keep the retry key reserved even after explicit artifact cleanup.
+        self._transition(sid, "cleaned", cleaned_at=time.time())
         return dict(session_id=sid, removed=True)
 
     def call(self, name, args, expected_epoch=None):
-        from ncu import request
         if name not in MANAGED_BY_NAME:
             raise ValueError("Unknown tool")
         validate(MANAGED_BY_NAME[name]["inputSchema"], args)
@@ -279,21 +307,18 @@ class Registry:
                 subprocess.Popen(["notify-send", "--", f"NCU: {label}", args["message"]],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return result(self.inspect(sid))
-        path = self.path(sid)
-        if self.inspect(sid)["state"] != "running":
+        with self.lock:
+            path = self.path(sid)
+            state = self.records[sid]["state"]
+        # The supervisor checks its lifecycle on dispatch. Reconcile only
+        # uncertain records, e.g. after broker restart or temporary RPC failure.
+        if state != "running" and self.inspect(sid)["state"] != "running":
             raise RuntimeError("Session is not running; inspect its retained lifecycle record")
         if name == "launch_app":
             command, cwd, env = resolve_profile(args, Path(path).parent)
             r = request(path, dict(op="launch", command=command, cwd=cwd, env=env))
             return r if r.get("isError") else result(r)
         return request(path, dict(op="call", name=name, arguments=args, expected_epoch=expected_epoch))
-
-
-def process_matches(pid, runtime):
-    try:
-        return str(runtime).encode() in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-    except FileNotFoundError:
-        return False
 
 
 def load_profiles():
@@ -316,8 +341,11 @@ def resolve_profile(args, runtime):
     # Each named profile has a separate directory within each session. Only
     # these literal placeholders expand; commands are never interpreted by a shell.
     import hashlib
-    directory = runtime / "profiles" / hashlib.sha256(args.get("profile", "default").encode()).hexdigest()[:16]
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # A concurrent cleanup must never cause a launch to recreate the runtime.
+    profiles_dir = runtime / "profiles"
+    profiles_dir.mkdir(mode=0o700, exist_ok=True)
+    directory = profiles_dir / hashlib.sha256(args.get("profile", "default").encode()).hexdigest()[:16]
+    directory.mkdir(mode=0o700, exist_ok=True)
     def expand(value):
         if not isinstance(value, str):
             raise ValueError("Profile values must be strings")
@@ -331,14 +359,12 @@ def resolve_profile(args, runtime):
     env = profile.get("env", {})
     if not isinstance(env, dict) or not all(isinstance(k, str) and "=" not in k for k in env):
         raise ValueError("Profile env must map variable names to strings")
-    from ncu import PROTECTED_APP_ENV
     if PROTECTED_APP_ENV.intersection(env):
         raise ValueError("Profile cannot override session endpoints/backends")
     return [expand(s) for s in argv], expand(profile["cwd"]) if "cwd" in profile else None, {k: expand(v) for k, v in env.items()}
 
 
 def serve_broker():
-    from ncu import MAX_REQUEST_BYTES, request
     os.umask(0o077)
     private_dir(broker_dir())
     lock = open(broker_dir() / "daemon.lock", "a")
@@ -349,54 +375,37 @@ def serve_broker():
     endpoint = broker_dir() / "broker.sock"
     endpoint.unlink(missing_ok=True)
 
-    class Handler(socketserver.StreamRequestHandler):
-        def handle(self):
-            if struct.unpack("3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != os.getuid():
-                return
-            try:
-                q = json.loads(self.rfile.readline(MAX_REQUEST_BYTES))
-                op = q.get("op")
-                finished = threading.Event()
-                def watch_disconnect():
-                    while not finished.wait(.05):
-                        try:
-                            if select.select([self.request], [], [], 0)[0] and not self.request.recv(1, socket.MSG_PEEK):
-                                if not finished.is_set():
-                                    request(registry.path(q["arguments"]["session_id"]), dict(op="mode", mode="manual"))
-                                return
-                        except Exception:
-                            return
-                if op == "call" and q.get("name") in BY_NAME:
-                    threading.Thread(target=watch_disconnect, daemon=True).start()
-                if op == "ping":
-                    r = dict(pid=os.getpid())
-                elif op == "call":
-                    r = registry.call(q["name"], q.get("arguments", {}), q.get("expected_epoch"))
-                elif op == "stop_session":
-                    r = result(registry.stop(q["session_id"], stopped_by="user"))
-                elif op == "route":
-                    payload = q["payload"]
-                    if payload.get("op") not in ("status", "mode", "resize"):
-                        raise ValueError("Unsupported broker route")
-                    r = request(registry.path(q["session_id"]), payload)
-                elif op == "attention_clear":
-                    with registry.lock:
-                        registry.path(q["session_id"])
-                        registry.records[q["session_id"]]["attention"] = None
-                        registry.save()
-                    r = dict(ok=True)
-                else:
-                    raise ValueError("Unknown broker operation")
-            except Exception as e:
-                r = dict(error=str(e))
-            if "finished" in locals():
-                finished.set()
-            try:
-                self.wfile.write((json.dumps(r) + "\n").encode())
-            except BrokenPipeError:
-                pass
+    class Handler(transport.Handler):
+        def error(self, exc):
+            return dict(error=str(exc))
 
-    class Server(socketserver.ThreadingUnixStreamServer):
-        daemon_threads = True
-    with Server(str(endpoint), Handler) as server:
+        def on_disconnect(self, q):
+            if q.get("op") == "call" and q.get("name") in BY_NAME:
+                path = registry.path(q["arguments"]["session_id"])
+                return lambda: request(path, dict(op="mode", mode="manual"))
+
+        def dispatch(self, q):
+            op = q.get("op")
+            if op == "ping":
+                r = dict(pid=os.getpid())
+            elif op == "call":
+                r = registry.call(q["name"], q.get("arguments", {}), q.get("expected_epoch"))
+            elif op == "stop_session":
+                r = result(registry.stop(q["session_id"], stopped_by="user"))
+            elif op == "route":
+                payload = q["payload"]
+                if payload.get("op") not in ("status", "mode", "resize"):
+                    raise ValueError("Unsupported broker route")
+                r = request(registry.path(q["session_id"]), payload)
+            elif op == "attention_clear":
+                with registry.lock:
+                    registry.path(q["session_id"])
+                    registry.records[q["session_id"]]["attention"] = None
+                    registry.save()
+                r = dict(ok=True)
+            else:
+                raise ValueError("Unknown broker operation")
+            return r
+
+    with transport.Server(str(endpoint), Handler) as server:
         server.serve_forever(poll_interval=.2)

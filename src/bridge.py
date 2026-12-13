@@ -387,8 +387,7 @@ class Bridge:
         text_deadline = time.monotonic() + TEXT_ACTION_TIMEOUT_SEC
         self.validate_pointer_options(name, args)
         # Record ownership at enqueue, before waiting for another action.
-        receipt = self.status()
-        epoch = receipt["epoch"] if expected_epoch is None else expected_epoch
+        epoch = self.status()["epoch"] if expected_epoch is None else expected_epoch
         with self.action_lock:
             st = self.status()
             if name == "list_apps":

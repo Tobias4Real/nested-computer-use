@@ -3,17 +3,15 @@
 This supervisor is launched only by input_events.py; ncu uses the normal Bridge.
 The instrumentation intentionally depends on these bridge internals:
 
-* Bridge.call calls status() to capture the receipt epoch immediately before
-  entering action_lock. It retains that epoch across the lock wait, unless the
-  MCP adapter supplied expected_epoch. No later status read may intervene
-  between that capture and lock entry: receipt_epoch is the last status result
-  on this request's thread, not a new compositor query at notification time.
+* MCP supplies expected_epoch before the supervisor takes action_lock.
+  Record any redundant status() query on this thread before lock entry.
+  Direct calls without expected_epoch still capture the local receipt epoch.
 * action_lock is a context-managed threading.Lock. A failed nonblocking acquire
   proves the request has reached the queue behind the active action. The lock
   wrapper publishes its signal before the blocking acquire. input_events.py
   reserves press_key("b") as the queued sentinel, waits for the atomic signal,
-  checks receipt and MCP epochs, then revokes ownership and checks the original
-  epoch-cancellation error. Changing this ordering requires updating both tests.
+  checks the MCP epoch and absence of a local probe, then revokes ownership
+  and checks the cancellation error. Update both tests if this ordering changes.
 * wait(seconds, epoch) polls status() on the action thread; its override measures
   those calls without changing the production 10 ms interval. chord() completes
   before helper probes call emit() directly to bypass bridge validation.
@@ -28,7 +26,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-import ncu
+import supervisor
 from bridge import Bridge
 
 
@@ -46,7 +44,7 @@ class EnqueueSignalLock:
             # behind the active action. Publish before waiting for that lock.
             self.bridge.write_json(
                 "queued-action.json",
-                dict(epoch=context.receipt_epoch, expected_epoch=context.expected_epoch),
+                dict(local_epoch=context.receipt_epoch, expected_epoch=context.expected_epoch),
             )
         self.lock.acquire()
         return self
@@ -69,6 +67,7 @@ class ProbeBridge(Bridge):
 
     def call(self, name, args, expected_epoch=None):
         self.context.queued_key = name == "press_key" and args.get("key") == "b"
+        self.context.receipt_epoch = None
         self.context.expected_epoch = expected_epoch
         try:
             return super().call(name, args, expected_epoch)
@@ -120,5 +119,5 @@ class ProbeBridge(Bridge):
 
 
 if __name__ == "__main__":
-    ncu.Bridge = ProbeBridge
-    ncu.serve(sys.argv[1], "headless", 1280, 960, None)
+    supervisor.Bridge = ProbeBridge
+    supervisor.serve(sys.argv[1], "headless", 1280, 960, None)

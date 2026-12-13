@@ -25,7 +25,7 @@ try:
     ], env=os.environ | host["app_env"] | dict(GTK_A11Y="none"),
         capture_output=True, text=True, timeout=10)
     assert result.returncode == 1, result
-    assert "Viewer connection timed out" in result.stderr, result.stderr
+    assert "connection timed out" in result.stderr.lower(), result.stderr
     print("PASS: standalone startup timeout exits 1 and reports its reason on stderr")
 finally:
     if compositor is not None:

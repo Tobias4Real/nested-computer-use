@@ -79,6 +79,8 @@ an explicit `session_id`, and actions serialize per session across clients.
 Separate sessions can progress concurrently, including on one MCP connection.
 Receipt checks and cancellation RPCs run outside the stdin reader, so a stalled
 session cannot block another session's cancellation or EOF input cleanup.
+The adapter releases a session's workers once all of its requests and
+revocations finish. The next request for that session starts fresh workers.
 
 Use these MCP tools:
 
@@ -86,6 +88,7 @@ Use these MCP tools:
   stable `session_id` and manifest path. Dimensions default to 1280 × 800.
   Keep the same `request_id` on retries. Conflicting parameters are rejected;
   a failed or stopped desktop is never replaced by retrying its creation.
+  A retry returns the saved reservation. Use `get_session` for current health.
 - `list_sessions()` and `get_session({session_id})` report lifecycle, health,
   windows, launched processes, ownership and attention status.
 - `launch_app({session_id, argv?, profile?})` launches an argument array in the
@@ -150,6 +153,19 @@ The registry and broker configuration live under `$XDG_STATE_HOME/ncu` (normally
 `NCU_STATE_DIR` and `NCU_BROKER_DIR` override these for isolated environments;
 use the same values for MCP clients and the manager. Runtime directories and
 registry files persist for diagnosis; no time-based cleanup runs automatically.
+
+### Session lifecycle and routing
+
+The CLI in `src/ncu.py` starts supervisors through `src/session.py`. Each
+supervisor in `src/supervisor.py` owns the live desktop and reports its state
+and applications together. The broker and supervisors share the same-UID
+Unix socket transport in `src/transport.py`.
+
+The broker persists reservations and lifecycle transitions. Inspection probes
+the supervisor outside the registry lock and discards results if the record
+changed in the meantime. Ordinary desktop calls skip detailed inspection for
+running sessions. The supervisor still checks its own lifecycle, and the
+bridge checks the receipt epoch after acquiring the session's action lock.
 
 ## Application launch profiles
 

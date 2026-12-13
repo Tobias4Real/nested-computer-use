@@ -260,8 +260,8 @@ def check_interruption(fixture, kind):
             queued = pool.submit(other.call, "press_key", dict(app=APP, key="b"))
             until(fixture.queue_signal.exists, f"{kind}: second action blocked at action lock")
             receipt = json.loads(fixture.queue_signal.read_text())
-            assert receipt["epoch"] == receipt["expected_epoch"] == old_epoch, (
-                f"{kind}: queued action did not capture the active epoch: {receipt}"
+            assert receipt["local_epoch"] is None and receipt["expected_epoch"] == old_epoch, (
+                f"{kind}: queued action failed to reuse the MCP epoch: {receipt}"
             )
             assert not queued.done(), f"{kind}: second request finished before revocation"
             fixture.queue_receipts.append(dict(interruption=kind, **receipt))

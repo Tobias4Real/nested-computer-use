@@ -192,14 +192,16 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         assert stats()["session_id"] == sid1
         assert len(request(host, dict(op="status"))["windows"]) == 1
         passed("Manager opens without selecting; viewing is observational; help marks attention without focus or selection changes")
-        hostcall("click", x=1060, y=875)
+        hostcall("click", x=1095, y=875)
         wait(lambda: stats()["armed"], "take control via icon toggle")
         good(hc.call("get_app_state", dict(app=manager_id), image=out / "human-control.png"))
-        hostcall("click", x=1060, y=875)
+        hostcall("click", x=1095, y=875)
         wait(lambda: stats()["mode"] == 1 and not stats()["armed"], "return via icon toggle")
         hostcall("press_key", key="F12")
         wait(lambda: stats()["armed"], "take control via F12")
-        for x, title in ((385, "Configure resolution"), (475, "Session details")):
+        # Bottom toolbar in the maximized 1280x900 isolated manager.
+        info_x, resolution_x = 358, 453
+        for x, title in ((resolution_x, "Configure resolution"), (info_x, "Session details")):
             hostcall("click", x=x, y=875)
             dialog_id = wait(lambda: next((w["window_id"] for w in request(host, dict(op="status"))["windows"]
                                           if w["title"] == title), None), title)
@@ -244,7 +246,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         request(host, dict(op="resize", width=1280, height=900))
         hostcall("get_app_state")
         stop_x = 1200
-        hostcall("click", x=385, y=875)
+        hostcall("click", x=resolution_x, y=875)
         dialog_id = wait(lambda: next((w["window_id"] for w in request(host, dict(op="status"))["windows"]
                                       if w["title"] == "Configure resolution"), None), "resolution dialog")
         def dialogcall(name, allow_closed=False, **args):
@@ -262,7 +264,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-broker-test-") as directory:
         wait(lambda: not any(w["window_id"] == dialog_id for w in request(host, dict(op="status"))["windows"]), "cancel dialog")
         assert request(paths[1], dict(op="status"))["outputs"][0]["width"] == 800
         hostcall("get_app_state")
-        hostcall("click", x=385, y=875)
+        hostcall("click", x=resolution_x, y=875)
         dialog_id = wait(lambda: next((w["window_id"] for w in request(host, dict(op="status"))["windows"]
                                       if w["title"] == "Configure resolution"), None), "reopen resolution dialog")
         dialogcall("get_app_state")

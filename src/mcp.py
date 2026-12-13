@@ -1,13 +1,41 @@
 """Concurrent stdio MCP adapter with explicit session routing and revocation."""
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 import sys
 import threading
 from schemas import TOOLS, MANAGED_TOOLS, BY_NAME, MANAGED_BY_NAME, validate
 
 
+class SessionQueue:
+    """Independent FIFO workers for ordered receipt, dispatch and revocation."""
+
+    def __init__(self, sid):
+        self.sid = sid
+        self.receipts = ThreadPoolExecutor(max_workers=1)
+        self.actions = ThreadPoolExecutor(max_workers=1)
+        self.controls = ThreadPoolExecutor(max_workers=1)
+        self.pending = 0
+
+    def shutdown(self, wait):
+        # Receipts hand work to actions. Drain in that order on EOF.
+        self.receipts.shutdown(wait=wait)
+        self.actions.shutdown(wait=wait)
+        self.controls.shutdown(wait=wait)
+
+
+@dataclass
+class Call:
+    queue: SessionQueue | None = None
+    desktop: bool = False
+    active: bool = False
+    cancelled: bool = False
+    epoch: int | None = None
+    error: str | None = None
+
+
 def stdio(path=None):
-    from ncu import read_session, request
+    from session import read_session, request
     from broker import broker_request
     fixed = path is not None
     if fixed:
@@ -17,23 +45,60 @@ def stdio(path=None):
     lock = threading.RLock()
     output = threading.Lock()
     closed = False
-    cancelled = set()
-    active = {}
+    pending = {}
+    queues = {}
+    general = ThreadPoolExecutor(max_workers=8)
 
     def route(sid, payload):
         return request(path, payload) if fixed else broker_request(dict(op="route", session_id=sid, payload=payload))
-
-    def revoke(sid):
-        try:
-            route(sid, dict(op="mode", mode="manual"))
-        except Exception:
-            pass
 
     def send(value):
         with output:
             print(json.dumps(value), flush=True)
 
-    def dispatch(q):
+    def release(queue):
+        # Called under lock. A control RPC can outlast the action it revoked.
+        queue.pending -= 1
+        if not queue.pending and not closed:
+            del queues[queue.sid]
+            queue.shutdown(wait=False)
+
+    def revoke(queue):
+        try:
+            route(queue.sid, dict(op="mode", mode="manual"))
+        except Exception:
+            pass
+        finally:
+            with lock:
+                release(queue)
+
+    def cancel(call):
+        if not call.cancelled and call.active and call.desktop:
+            call.queue.pending += 1
+            call.queue.controls.submit(revoke, call.queue)
+        call.cancelled = True
+
+    def invoke(ident, params, call):
+        try:
+            with lock:
+                if closed or call.cancelled:
+                    raise RuntimeError("MCP request cancelled/disconnected before dispatch")
+                call.active = call.error is None
+            try:
+                if call.error is not None:
+                    raise ValueError(call.error)
+                payload = dict(op="call", name=params["name"], arguments=params.get("arguments", {}),
+                               expected_epoch=call.epoch)
+                return request(path, payload) if fixed else broker_request(payload)
+            except Exception as e:
+                return dict(isError=True, content=[dict(type="text", text=str(e))])
+        finally:
+            # Forget the request before publishing its reply. The client can
+            # immediately reuse its ID, including after cancellation.
+            with lock:
+                del pending[ident]
+
+    def dispatch(q, call=None):
         ident = q["id"]
         try:
             method, params = q["method"], q.get("params", {})
@@ -51,48 +116,30 @@ def stdio(path=None):
             elif method == "tools/list":
                 r = dict(tools=TOOLS if fixed else MANAGED_TOOLS)
             elif method == "tools/call":
-                sid = q.get("_session")
-                with lock:
-                    if closed or ident in cancelled:
-                        raise RuntimeError("MCP request cancelled/disconnected before dispatch")
-                    active[ident] = sid
-                try:
-                    if q.get("_enqueue_error"):
-                        raise ValueError(q["_enqueue_error"])
-                    payload = dict(op="call", name=params["name"], arguments=params.get("arguments", {}), expected_epoch=q.get("_epoch"))
-                    r = request(path, payload) if fixed else broker_request(payload)
-                except Exception as e:
-                    r = dict(isError=True, content=[dict(type="text", text=str(e))])
-                finally:
-                    with lock:
-                        active.pop(ident, None)
+                r = invoke(ident, params, call)
             else:
                 send(dict(jsonrpc="2.0", id=ident, error=dict(code=-32601, message="Method not found")))
                 return
             send(dict(jsonrpc="2.0", id=ident, result=r))
         except Exception as e:
             send(dict(jsonrpc="2.0", id=ident, error=dict(code=-32603, message=str(e))))
+        finally:
+            if call and call.queue:
+                with lock:
+                    release(call.queue)
 
-    def prepare(q, lane):
-        # Capture the receipt epoch independently of the action queue: later
-        # calls must retain the old epoch while an earlier action is running.
+    def prepare(q, call):
+        # Capture the epoch even while an earlier action is still running.
         try:
             with lock:
-                if closed or q["id"] in cancelled:
+                if closed or call.cancelled:
                     raise RuntimeError("MCP request cancelled/disconnected before receipt")
-            if q.get("_session") is not None:
-                q["_epoch"] = route(q["_session"], dict(op="status"))["epoch"]
+            if call.desktop:
+                call.epoch = route(call.queue.sid, dict(op="status"))["epoch"]
         except Exception as e:
-            q["_enqueue_error"] = str(e)
-        lane.submit(dispatch, q)
+            call.error = str(e)
+        call.queue.actions.submit(dispatch, q, call)
 
-    # Receipt and action queues are separate, ordered lanes per session. A
-    # blocked receipt never prevents stdin from consuming cancellation or EOF.
-    # Existing supervisor locks also serialize actions across MCP clients.
-    lanes = {}
-    receipts = {}
-    controls = {}
-    general = ThreadPoolExecutor(max_workers=8)
     try:
         for line in sys.stdin:
             try:
@@ -107,44 +154,48 @@ def stdio(path=None):
             if q["method"] == "notifications/cancelled":
                 ident = q.get("params", {}).get("requestId")
                 with lock:
-                    cancelled.add(ident)
-                    sid = active.get(ident)
-                if sid is not None:
-                    controls[sid].submit(revoke, sid)
+                    if type(ident) in (int, str) and ident in pending:
+                        cancel(pending[ident])
                 continue
-            if q.get("id") is None:
+            ident = q.get("id")
+            if ident is None:
                 continue
-            lane = general
-            if q["method"] == "tools/call":
-                try:
-                    params = q.get("params", {})
-                    name, args = params["name"], params.get("arguments", {})
-                    catalog = BY_NAME if fixed else MANAGED_BY_NAME
-                    validate(catalog[name]["inputSchema"], args)
-                    sid = str(path) if fixed else args.get("session_id")
-                    # Retain the enqueue epoch even while an earlier call is in
-                    # flight; a later takeover must invalidate queued actions.
-                    if name in BY_NAME:
-                        q["_session"] = sid
-                    if sid:
-                        if sid not in lanes:
-                            lanes[sid] = ThreadPoolExecutor(max_workers=1)
-                            receipts[sid] = ThreadPoolExecutor(max_workers=1)
-                            controls[sid] = ThreadPoolExecutor(max_workers=1)
-                        receipts[sid].submit(prepare, q, lanes[sid])
-                        continue
-                except Exception as e:
-                    q["_enqueue_error"] = str(e)
-            lane.submit(dispatch, q)
+            if type(ident) not in (int, str):
+                send(dict(jsonrpc="2.0", id=None, error=dict(code=-32600, message="Invalid request ID")))
+                continue
+            if q["method"] != "tools/call":
+                general.submit(dispatch, q)
+                continue
+            call = Call()
+            sid = None
+            try:
+                params = q.get("params", {})
+                name, args = params["name"], params.get("arguments", {})
+                catalog = BY_NAME if fixed else MANAGED_BY_NAME
+                validate(catalog[name]["inputSchema"], args)
+                sid = str(path) if fixed else args.get("session_id")
+                call.desktop = name in BY_NAME
+            except Exception as e:
+                call.error = str(e)
+            with lock:
+                if ident in pending:
+                    send(dict(jsonrpc="2.0", id=ident, error=dict(code=-32600, message="Duplicate request ID")))
+                    continue
+                pending[ident] = call
+                if sid is None:
+                    general.submit(dispatch, q, call)
+                else:
+                    if sid not in queues:
+                        queues[sid] = SessionQueue(sid)
+                    call.queue = queues[sid]
+                    call.queue.pending += 1
+                    call.queue.receipts.submit(prepare, q, call)
     finally:
         with lock:
             closed = True
-            affected = set(active.values()) - {None}
-        for sid in affected:
-            controls[sid].submit(revoke, sid)
-        # Finish receipt submissions before closing action executors. Revocation
-        # already runs independently for every affected session during this wait.
-        for receipt in receipts.values():
-            receipt.shutdown(wait=True)
-        for lane in [general, *lanes.values(), *controls.values()]:
-            lane.shutdown(wait=True)
+            for call in pending.values():
+                cancel(call)
+        # All revocations have been submitted before waiting on any session.
+        for queue in queues.values():
+            queue.shutdown(wait=True)
+        general.shutdown(wait=True)
