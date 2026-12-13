@@ -42,6 +42,9 @@ def main():
     rpc_parser = sub.add_parser("_manager-rpc")
     rpc_parser.add_argument("payload")
     sub.add_parser("manager")
+    web = sub.add_parser("web", help="Serve the read-only AV1 session viewer on loopback")
+    web.add_argument("--listen", default="127.0.0.1:8080", help="Loopback IP:port (default 127.0.0.1:8080)")
+    web.add_argument("--software", action="store_true", help="Use FFmpeg libaom-av1 instead of VA-API")
     sub.add_parser("sessions")
     config = sub.add_parser("broker-config")
     config.add_argument("--limit", type=int)
@@ -89,6 +92,12 @@ def main():
     elif a.cmd == "_manager-rpc":
         from broker import broker_request
         print(json.dumps(broker_request(json.loads(a.payload))))
+    elif a.cmd == "web":
+        from broker import broker_dir, ensure_broker
+        ensure_broker()
+        binary = str(preview_binary())
+        os.execv(binary, [binary, "--web", str(broker_dir() / "broker.sock"), a.listen,
+                          "software" if a.software else "vaapi"])
     elif a.cmd == "_broker":
         from broker import serve_broker
         serve_broker()

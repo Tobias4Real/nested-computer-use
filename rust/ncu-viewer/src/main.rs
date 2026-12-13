@@ -2,6 +2,7 @@ mod broker;
 mod model;
 mod shell;
 mod viewer;
+mod web;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -55,7 +56,17 @@ impl Options {
     }
 }
 fn main() -> glib::ExitCode {
-    let options = match Options::parse(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [flag, broker, listen, codec] = args.as_slice() {
+        if flag == "--web" {
+            if let Err(error) = web::serve(broker, listen, codec) {
+                eprintln!("ncu web: {error}");
+                return glib::ExitCode::FAILURE;
+            }
+            return glib::ExitCode::SUCCESS;
+        }
+    }
+    let options = match Options::parse(&args) {
         Ok(options) => options,
         Err(error) => {
             eprintln!("{error}");

@@ -7,6 +7,7 @@ mod ffi;
 mod input;
 mod ownership;
 mod render;
+pub(crate) mod stream;
 #[allow(
     dead_code,
     non_snake_case,

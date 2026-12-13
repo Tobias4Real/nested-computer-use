@@ -1,0 +1,188 @@
+"use strict";
+
+const byId = id => document.getElementById(id);
+const canvas = document.querySelector("canvas");
+const context = canvas.getContext("2d", { alpha: false });
+const list = byId("sessions");
+const token = location.hash.slice(1) || sessionStorage.getItem("token");
+window.addEventListener("hashchange", () => location.reload());
+if (location.hash) {
+  history.replaceState(null, "", "/");
+  sessionStorage.setItem("token", token);
+}
+
+async function get(path, signal) {
+  const response = await fetch(path, { signal, headers: { Authorization: "Bearer " + token } });
+  if (!response.ok) throw new Error(await response.text());
+  return response;
+}
+
+let selected = null;
+let active = null;
+let sessions = [];
+let paused = false;
+
+function stop(state, message, retry = false) {
+  active?.abort();
+  active = null;
+  canvas.hidden = true;
+  canvas.width = 0;
+  byId("state").className = "";
+  byId("state").textContent = state;
+  byId("format").textContent = "";
+  byId("fullscreen").disabled = true;
+  byId("placeholder").hidden = false;
+  byId("message").textContent = message;
+  byId("retry").hidden = !retry;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+
+function updateTitle() {
+  const session = sessions.find(s => s.id === selected);
+  byId("name").textContent = session?.name || "Session viewer";
+  byId("details").textContent = ["Read-only", session?.owner, session?.task].filter(Boolean).join(" · ");
+  byId("close").hidden = !selected;
+  for (const button of list.children) {
+    button.setAttribute("aria-pressed", String(button.dataset.id === selected));
+  }
+}
+
+function select(id) {
+  paused = false;
+  selected = id;
+  updateTitle();
+  if (!id) {
+    stop("Disconnected", "Select a session to view its desktop.");
+    return;
+  }
+  stop("Connecting", "Connecting to the desktop…");
+  active = new AbortController();
+  const { signal } = active;
+  watch(id, signal).catch(error => {
+    if (!signal.aborted) stop("Unavailable", error.message, true);
+  });
+}
+
+// HTTP chunks can split a record at any byte, or contain several records.
+function packetReader(reader) {
+  let remaining = new Uint8Array();
+  return async length => {
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    while (offset < length) {
+      if (!remaining.length) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("The desktop stream ended.");
+        remaining = value;
+      }
+      const size = Math.min(remaining.length, length - offset);
+      bytes.set(remaining.subarray(0, size), offset);
+      remaining = remaining.subarray(size);
+      offset += size;
+    }
+    return bytes;
+  };
+}
+
+async function watch(id, signal) {
+  const config = { codec: "av01.0.08M.08", optimizeForLatency: true };
+  if (!window.VideoDecoder || !(await VideoDecoder.isConfigSupported(config)).supported) {
+    throw new Error("This browser needs WebCodecs with AV1 decoding. Try a current Chromium browser.");
+  }
+  const response = await get("/stream/" + id, signal);
+  const read = packetReader(response.body.getReader());
+  let decoder;
+  signal.addEventListener("abort", () => {
+    if (decoder?.state === "configured") decoder.close();
+  }, { once: true });
+  while (!signal.aborted) {
+    const header = new DataView((await read(9)).buffer);
+    const length = header.getUint32(0, true);
+    const width = header.getUint16(4, true);
+    const height = header.getUint16(6, true);
+    const reset = header.getUint8(8);
+    if (!length || length > 32 * 1024 * 1024) throw new Error("Invalid AV1 packet.");
+    const data = await read(length);
+    if (signal.aborted) return;
+    if (reset) {
+      decoder?.close();
+      decoder = new VideoDecoder({
+        error() {
+          if (!signal.aborted) stop("Unavailable", "The browser could not decode this AV1 stream.", true);
+        },
+        output(frame) {
+          try {
+            if (signal.aborted) return;
+            if (canvas.width !== width || canvas.height !== height) {
+              canvas.width = width;
+              canvas.height = height;
+              byId("format").textContent = width + " × " + height + "  ·  AV1";
+              byId("state").className = "live";
+              byId("state").textContent = "Live";
+              byId("placeholder").hidden = true;
+              canvas.hidden = false;
+              byId("fullscreen").disabled = !document.fullscreenEnabled;
+            }
+            context.drawImage(frame, 0, 0);
+          } finally {
+            frame.close();
+          }
+        }
+      });
+      decoder.configure(config);
+    }
+    // Flushing would require a fresh keyframe. Let fetch apply backpressure
+    // while the decoder catches up, preserving all frame references.
+    while (!signal.aborted && decoder.decodeQueueSize > 8) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    if (signal.aborted) return;
+    decoder.decode(new EncodedVideoChunk({
+      type: reset ? "key" : "delta", timestamp: Math.round(performance.now() * 1000), data
+    }));
+  }
+}
+
+async function refresh() {
+  try {
+    const rows = await (await get("/sessions", AbortSignal.timeout(12000))).json();
+    byId("broker").textContent = rows.length ? "" : "No active sessions";
+    byId("count").textContent = rows.length;
+    if (JSON.stringify(sessions) === JSON.stringify(rows)) return;
+    sessions = rows;
+    list.replaceChildren(...rows.map(s => {
+      const row = document.createElement("button");
+      const status = document.createElement("small");
+      row.textContent = s.name;
+      row.dataset.id = s.id;
+      row.disabled = !s.viewable;
+      row.classList.toggle("attention", !!s.attention);
+      row.title = s.attention || s.task || s.name;
+      status.textContent = s.status;
+      row.append(status);
+      row.onclick = () => { if (selected !== s.id || !active) select(s.id); };
+      return row;
+    }));
+    if (selected && !sessions.some(s => s.id === selected && s.viewable)) select(null);
+    updateTitle();
+  } catch (error) {
+    byId("broker").textContent = error.message;
+  } finally {
+    setTimeout(refresh, 2000);
+  }
+}
+
+byId("retry").onclick = () => select(selected);
+byId("close").onclick = () => select(null);
+byId("fullscreen").onclick = () => byId("stage").requestFullscreen();
+window.addEventListener("pagehide", () => select(null));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && active) {
+    paused = true;
+    stop("Paused", "Preview paused while the tab was hidden.", true);
+  } else if (!document.hidden && paused) {
+    select(selected);
+  }
+});
+if (token) refresh();
+else byId("broker").textContent = "Open the private URL printed by ncu web.";

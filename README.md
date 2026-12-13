@@ -29,8 +29,9 @@ system interpreter so PyGObject and pyatspi are available without pip.
 
 The client build produces `build/ncu-preview`, the Rust/libadwaita manager and
 standalone viewer. GTK >= 4.14, libadwaita >= 1.4 and Rust >= 1.85 are required.
-Cargo uses the committed lockfile and pinned toolchain. The only direct crates
-are GTK, libadwaita and serde_json; GLib/GIO come through GTK's re-exports.
+Cargo uses the committed lockfile and pinned toolchain. The direct crates are
+GTK, libadwaita, serde_json and libc. GLib/GIO come through GTK's re-exports.
+The optional web viewer also uses FFmpeg at runtime.
 
 ```bash
 ./ncu manager
@@ -153,6 +154,49 @@ The registry and broker configuration live under `$XDG_STATE_HOME/ncu` (normally
 `NCU_STATE_DIR` and `NCU_BROKER_DIR` override these for isolated environments;
 use the same values for MCP clients and the manager. Runtime directories and
 registry files persist for diagnosis; no time-based cleanup runs automatically.
+
+### Read-only web manager
+
+Run the server on the NCU machine, using the same broker environment as your
+MCP clients. It works without a host Wayland display.
+
+```bash
+./ncu web                             # 127.0.0.1:8080, hardware AV1
+./ncu web --listen 127.0.0.1:0        # Choose a free loopback port
+./ncu web --software                  # Use libaom on the CPU
+```
+
+Open the **complete private URL** printed on startup in a browser with WebCodecs
+AV1 decoding, such as a current Chromium browser. Anyone with that URL and
+network access to the listener can view all broker sessions. The page moves the
+random token from the URL fragment into tab storage and sends it in the
+Authorization header. Restarting the server invalidates the URL. The listener
+accepts only loopback addresses and checks the requested host. For a remote
+machine, run `ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 user@host` locally and
+open the same URL. Keep the ports identical and the unencrypted HTTP listener
+private.
+
+Select a session to watch it. The list refreshes every two seconds. Viewing
+leaves input ownership and help requests unchanged. Only the selected desktop
+streams. Switching, disconnecting or hiding the tab releases the preview slot.
+Returning to the tab resumes the paused preview. Each desktop accepts one
+viewer across web tabs, the native manager and standalone previews. Close
+the competing preview and retry if the slot is busy. Ctrl+C stops the web
+server and leaves the sessions running.
+
+The server uses the session's private Wayland screencopy endpoint, a reusable
+shared-memory buffer and FFmpeg on PATH. The default `av1_vaapi` encoder
+requires AV1 hardware encoding on the session's render node. Check
+`ffmpeg -hide_banner -encoders` for `av1_vaapi` or `libaom-av1`. The latter
+is required for `--software`. The browser still needs AV1 decoding in either
+mode. Frames are captured on damage at up to 30 FPS, converted to 4:2:0
+and streamed as length-prefixed AV1 packets over HTTP. Resizing the desktop
+restarts encoding at the new size. Bandwidth does not adapt to network
+conditions. There is no web input, clipboard, audio or session management API
+for changing session state.
+
+Run `/usr/bin/python3 tests/web_manager.py` for the software integration test
+or append `--vaapi` to test hardware encoding. Both use a disposable broker.
 
 ### Session lifecycle and routing
 

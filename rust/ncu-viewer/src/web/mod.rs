@@ -1,0 +1,318 @@
+//! Loopback-only, one GET per connection. The browser never supplies a broker
+//! request, filesystem path, launch command or encoder option.
+mod encoder;
+use crate::{model, viewer::stream::Capture};
+use encoder::Encoder;
+use serde_json::{json, Value};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Error, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::net::UnixStream,
+    },
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Server {
+    broker: String,
+    host: String,
+    token: String,
+    software: bool,
+}
+
+pub fn serve(broker: &str, listen: &str, codec: &str) -> io::Result<()> {
+    let addr: SocketAddr = listen
+        .parse()
+        .map_err(|_| Error::other("Expected a loopback IP:port"))?;
+    if !addr.ip().is_loopback() {
+        return Err(Error::other("Only loopback addresses are supported"));
+    }
+    let listener = TcpListener::bind(addr)?;
+    let address = listener.local_addr()?;
+    let host = if address.port() == 80 {
+        address.to_string().trim_end_matches(":80").to_owned()
+    } else {
+        address.to_string()
+    };
+    let mut random = [0; 32];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    use std::fmt::Write as _;
+    let mut token = String::new();
+    for byte in random {
+        write!(token, "{byte:02x}").unwrap();
+    }
+    println!("http://{host}/#{token}");
+    let server = Arc::new(Server {
+        broker: broker.into(),
+        host,
+        token,
+        software: codec == "software",
+    });
+    for client in listener.incoming() {
+        let client = match client {
+            Ok(client) => client,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
+            Err(e) => return Err(e),
+        };
+        if Arc::strong_count(&server) > 32 {
+            continue;
+        }
+        let server = server.clone();
+        thread::spawn(move || {
+            if let Err(e) = server.handle(client) {
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) {
+                    eprintln!("ncu web: {e}");
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+// Idle, damage-based capture may wait indefinitely. Also observe TCP FIN so
+// switching away always frees the compositor's single preview slot.
+fn wait(peer: &TcpStream, fd: RawFd, events: i16, deadline: Option<Instant>) -> io::Result<()> {
+    let mut fds = [
+        libc::pollfd {
+            fd: peer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        },
+    ];
+    loop {
+        let timeout = deadline.map_or(-1, |t| {
+            t.saturating_duration_since(Instant::now()).as_millis() as i32
+        });
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        if rc < 0 {
+            let error = Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if rc == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if fds[0].revents != 0 {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        return Ok(());
+    }
+}
+
+fn headers(client: &mut TcpStream, status: &str, mime: &str) -> io::Result<()> {
+    write!(client, "HTTP/1.1 {status}\r\n\
+        Connection: close\r\n\
+        Content-Type: {mime}\r\n\
+        Cache-Control: no-store\r\n\
+        X-Content-Type-Options: nosniff\r\n\
+        Referrer-Policy: no-referrer\r\n\
+        Cross-Origin-Resource-Policy: same-origin\r\n\
+        Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'\r\n\r\n")
+}
+fn reject(client: &mut TcpStream, status: &str, message: &str) -> io::Result<()> {
+    headers(client, status, "text/plain; charset=utf-8")?;
+    client.write_all(message.as_bytes())
+}
+
+impl Server {
+    fn rpc(&self, name: &str, arguments: Value) -> io::Result<Value> {
+        let mut socket = UnixStream::connect(&self.broker)?;
+        socket.set_read_timeout(Some(Duration::from_secs(8)))?;
+        writeln!(
+            socket,
+            "{}",
+            json!({"op":"call","name":name,"arguments":arguments})
+        )?;
+        let mut line = String::new();
+        BufReader::new(socket.take(32 * 1024 * 1024)).read_line(&mut line)?;
+        let mut response: Value = serde_json::from_str(&line)?;
+        if response["isError"] != false {
+            return Err(Error::other("Broker request failed"));
+        }
+        Ok(response["structuredContent"].take())
+    }
+
+    fn sessions(&self) -> io::Result<Vec<Value>> {
+        let result = self.rpc("list_sessions", json!({}))?;
+        let sessions = result["sessions"]
+            .as_array()
+            .ok_or_else(|| Error::other("Missing sessions"))?;
+        Ok(sessions.iter().filter(|s| !model::terminal(s)).map(|s| json!({
+            "id":s["session_id"],"name":s["name"],"task":s["task"],"owner":s["owner"],
+            "status":model::state(s),"attention":s["attention"]["message"],"viewable":model::viewable(s)
+        })).collect())
+    }
+
+    fn manifest(&self, id: &str) -> io::Result<Value> {
+        let session = self.rpc("get_session", json!({"session_id":id}))?;
+        if !model::viewable(&session) || session["session_id"] != id {
+            return Err(Error::other("Session unavailable"));
+        }
+        let manifest: Value =
+            serde_json::from_reader(File::open(model::text(&session, "manifest"))?)?;
+        if manifest["id"] != id {
+            return Err(Error::other("Session identity changed"));
+        }
+        Ok(manifest)
+    }
+
+    fn handle(&self, mut client: TcpStream) -> io::Result<()> {
+        client.set_read_timeout(Some(Duration::from_secs(3)))?;
+        client.set_write_timeout(Some(Duration::from_secs(5)))?;
+        client.set_nodelay(true)?;
+        let mut request = String::new();
+        let mut reader = BufReader::new((&client).take(16 * 1024));
+        while !request.ends_with("\r\n\r\n") {
+            if reader.read_line(&mut request)? == 0 {
+                return Ok(());
+            }
+        }
+        let mut lines = request.lines();
+        let Some(path) = lines
+            .next()
+            .and_then(|l| l.strip_prefix("GET "))
+            .and_then(|l| l.strip_suffix(" HTTP/1.1"))
+        else {
+            return reject(&mut client, "400 Bad Request", "Expected GET");
+        };
+        let mut host = None;
+        let mut auth = None;
+        for line in lines.take_while(|line| !line.is_empty()) {
+            let Some((name, value)) = line.split_once(':') else {
+                return reject(&mut client, "400 Bad Request", "Invalid header");
+            };
+            let value = value.trim();
+            match name.to_ascii_lowercase().as_str() {
+                "host" => {
+                    if host.replace(value).is_some() {
+                        return reject(&mut client, "400 Bad Request", "Duplicate host");
+                    }
+                }
+                "authorization" => auth = value.strip_prefix("Bearer "),
+                "origin" if value != format!("http://{}", self.host) => {
+                    return reject(&mut client, "403 Forbidden", "Wrong origin")
+                }
+                _ => {}
+            }
+        }
+        if host != Some(self.host.as_str()) {
+            return reject(&mut client, "403 Forbidden", "Wrong host");
+        }
+        let asset: Option<(&str, &[u8])> = match path {
+            "/" => Some(("text/html; charset=utf-8", include_bytes!("index.html"))),
+            "/manager.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_bytes!("manager.js"),
+            )),
+            "/style.css" => Some(("text/css", include_bytes!("style.css"))),
+            "/icon.svg" => Some((
+                "image/svg+xml",
+                include_bytes!("../../../../assets/ncu-manager.svg"),
+            )),
+            _ => None,
+        };
+        if let Some((mime, bytes)) = asset {
+            headers(&mut client, "200 OK", mime)?;
+            return client.write_all(bytes);
+        }
+        if auth != Some(self.token.as_str()) {
+            return reject(
+                &mut client,
+                "401 Unauthorized",
+                "Open the private URL printed by ncu web.",
+            );
+        }
+        if path == "/sessions" {
+            let Ok(sessions) = self.sessions() else {
+                return reject(
+                    &mut client,
+                    "503 Service Unavailable",
+                    "Cannot reach the session broker.",
+                );
+            };
+            headers(&mut client, "200 OK", "application/json")?;
+            return serde_json::to_writer(client, &sessions).map_err(Error::other);
+        }
+        let Some(id) = path
+            .strip_prefix("/stream/")
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return reject(&mut client, "404 Not Found", "Unknown request");
+        };
+        self.stream(client, id)
+    }
+
+    fn stream(&self, mut client: TcpStream, id: &str) -> io::Result<()> {
+        let Ok(manifest) = self.manifest(id) else {
+            return reject(&mut client, "404 Not Found", "Session unavailable.");
+        };
+        let mut capture = match Capture::connect(model::text(&manifest, "preview_socket")) {
+            Ok(capture) => capture,
+            Err(_) => {
+                return reject(
+                    &mut client,
+                    "409 Conflict",
+                    "Cannot connect to this preview.",
+                )
+            }
+        };
+        let mut encoder: Option<Encoder> = None;
+        let mut started = false;
+        loop {
+            let next = Instant::now() + Duration::from_secs_f64(1.0 / 30.0);
+            let frame =
+                match capture.next(|fd, deadline| wait(&client, fd, libc::POLLIN, deadline)) {
+                    Ok(frame) => frame,
+                    Err(_) if !started => return reject(
+                        &mut client,
+                        "409 Conflict",
+                        "Preview unavailable. Close any other viewer for this session and retry.",
+                    ),
+                    Err(e) => return Err(e),
+                };
+            let packet = match Encoder::packet(
+                &mut encoder,
+                &client,
+                frame,
+                model::text(&manifest, "render_node"),
+                self.software,
+            ) {
+                Ok(packet) => packet,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
+                Err(e) if !started => {
+                    eprintln!("ncu web: AV1 encoding failed: {e}");
+                    return reject(
+                        &mut client,
+                        "503 Service Unavailable",
+                        if self.software {
+                            "Software encoding failed. Check FFmpeg and libaom-av1."
+                        } else {
+                            "Hardware encoding failed. Check FFmpeg and VA-API or start ncu web --software."
+                        },
+                    );
+                }
+                Err(e) => return Err(e),
+            };
+            if !started {
+                headers(&mut client, "200 OK", "application/octet-stream")?;
+                started = true;
+            }
+            client.write_all(packet)?;
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    }
+}
