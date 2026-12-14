@@ -608,9 +608,9 @@ impl Shell {
         let title = if name.is_empty() {
             "NCU Manager".to_string()
         } else if let Some((width, height)) = self.viewer.desktop_size() {
-            format!("NCU Manager - {name} ({width}x{height})")
+            format!("NCU Manager – {name} ({width}x{height})")
         } else {
-            format!("NCU Manager - {name}")
+            format!("NCU Manager – {name}")
         };
         if self.window.title().as_deref() != Some(title.as_str()) {
             self.window.set_title(Some(&title));

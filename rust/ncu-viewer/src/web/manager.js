@@ -56,7 +56,7 @@ function stop(state, message, retry = false) {
 function updateTitle() {
   const session = sessions.find(s => s.id === selected);
   const size = canvas.hidden ? "" : ` (${canvas.width}×${canvas.height})`;
-  const title = session ? `NCU Manager - ${session.name}${size}` : "NCU Manager";
+  const title = session ? `NCU Manager – ${session.name}${size}` : "NCU Manager";
   byId("name").textContent = title;
   byId("name").title = title;
   byId("session-name").textContent = session?.name || "";
