@@ -22,14 +22,30 @@ let active = null;
 let sessions = [];
 let paused = false;
 
+const narrow = matchMedia("(max-width: 700px)");
+const dialog = document.querySelector("dialog");
+
+function showSidebar(show) {
+  byId("sidebar").hidden = !show;
+  byId("toggle").setAttribute("aria-expanded", String(show));
+  if (!show) byId("toggle").focus();
+  else if (narrow.matches) byId("dismiss").focus();
+}
+
+byId("toggle").onclick = () => showSidebar(byId("sidebar").hidden);
+byId("dismiss").onclick = () => showSidebar(false);
+narrow.onchange = () => showSidebar(!narrow.matches || !selected);
+byId("info").onclick = () => dialog.showModal();
+
 function stop(state, message, retry = false) {
   active?.abort();
   active = null;
   canvas.hidden = true;
   canvas.width = 0;
-  byId("state").className = "";
+  byId("heading").textContent = selected ? state : "No Session Selected";
   byId("state").textContent = state;
-  byId("format").textContent = "";
+  byId("format").textContent = state;
+  updateTitle();
   byId("fullscreen").disabled = true;
   byId("placeholder").hidden = false;
   byId("message").textContent = message;
@@ -39,8 +55,15 @@ function stop(state, message, retry = false) {
 
 function updateTitle() {
   const session = sessions.find(s => s.id === selected);
-  byId("name").textContent = session?.name || "Session viewer";
-  byId("details").textContent = ["Read-only", session?.owner, session?.task].filter(Boolean).join(" · ");
+  const size = canvas.hidden ? "" : ` (${canvas.width}×${canvas.height})`;
+  const title = session ? `NCU Manager - ${session.name}${size}` : "NCU Manager";
+  byId("name").textContent = title;
+  byId("name").title = title;
+  byId("session-name").textContent = session?.name || "";
+  byId("owner").textContent = session?.owner || "—";
+  byId("task").textContent = session?.task || "—";
+  byId("info").disabled = !session;
+  if (!session) dialog.close();
   byId("close").hidden = !selected;
   for (const button of list.children) {
     button.setAttribute("aria-pressed", String(button.dataset.id === selected));
@@ -50,7 +73,6 @@ function updateTitle() {
 function select(id) {
   paused = false;
   selected = id;
-  updateTitle();
   if (!id) {
     stop("Disconnected", "Select a session to view its desktop.");
     return;
@@ -132,10 +154,10 @@ async function watch(id, signal) {
               canvas.width = width;
               canvas.height = height;
               byId("format").textContent = width + " × " + height + "  ·  " + label + "  ·  " + backend;
-              byId("state").className = "live";
               byId("state").textContent = "Live";
               byId("placeholder").hidden = true;
               canvas.hidden = false;
+              updateTitle();
               byId("fullscreen").disabled = !document.fullscreenEnabled;
             }
             context.drawImage(frame, 0, 0);
@@ -162,7 +184,7 @@ async function refresh() {
   try {
     const rows = await (await get("/sessions", AbortSignal.timeout(12000))).json();
     byId("broker").textContent = rows.length ? "" : "No active sessions";
-    byId("count").textContent = rows.length;
+    byId("broker").classList.remove("error");
     if (JSON.stringify(sessions) === JSON.stringify(rows)) return;
     sessions = rows;
     list.replaceChildren(...rows.map(s => {
@@ -172,15 +194,20 @@ async function refresh() {
       row.dataset.id = s.id;
       row.disabled = !s.viewable;
       row.classList.toggle("attention", !!s.attention);
+      row.classList.toggle("failed", s.status === "Failed");
       row.title = s.attention || s.task || s.name;
       status.textContent = s.status;
       row.append(status);
-      row.onclick = () => { if (selected !== s.id || !active) select(s.id); };
+      row.onclick = () => {
+        if (selected !== s.id || !active) select(s.id);
+        if (narrow.matches) showSidebar(false);
+      };
       return row;
     }));
     if (selected && !sessions.some(s => s.id === selected && s.viewable)) select(null);
     updateTitle();
   } catch (error) {
+    byId("broker").classList.add("error");
     byId("broker").textContent = error.message;
   } finally {
     setTimeout(refresh, 2000);
@@ -188,7 +215,10 @@ async function refresh() {
 }
 
 byId("retry").onclick = () => select(selected);
-byId("close").onclick = () => select(null);
+byId("close").onclick = () => {
+  select(null);
+  showSidebar(true);
+};
 byId("fullscreen").onclick = () => byId("stage").requestFullscreen();
 window.addEventListener("pagehide", () => select(null));
 document.addEventListener("visibilitychange", () => {

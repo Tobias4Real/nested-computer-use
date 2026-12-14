@@ -1,66 +1,123 @@
 :root {
-  color-scheme: dark;
-  font: 14px system-ui, sans-serif;
-  color: #ecf1f8;
-  background: #101620;
-  --line: #293341;
-  --muted: #a1afc2;
-  --mint: #63e3cc;
+  color-scheme: light dark;
+  font: 14px/1.35 "Adwaita Sans", Cantarell, system-ui, sans-serif;
+  color: light-dark(#2e2e32, #fff);
+  background: var(--window);
+  --window: light-dark(#fafafb, #242424);
+  --sidebar: light-dark(#ebebed, #303030);
+  --card: light-dark(white, #383838);
+  --hover: light-dark(#0000000c, #ffffff10);
+  --button: light-dark(#00000012, #ffffff19);
+  --selected: light-dark(#00000018, #ffffff23);
+  --error: light-dark(#c01c28, #ff938c);
+  --warning: light-dark(#905400, #ffbe6f);
+  --accent: light-dark(#3584e4, #78aeed);
 }
 * { box-sizing: border-box }
 [hidden] { display: none !important }
-body { margin: 0; height: 100dvh; display: grid; grid-template-columns: clamp(240px, 23vw, 340px) 1fr }
-aside, main { min-width: 0; min-height: 0; display: flex; flex-direction: column }
-aside { border-right: 1px solid var(--line); background: #161e2a }
-header, footer, h2 { display: flex; align-items: center; gap: 12px }
-header { padding: 0 20px; min-height: 76px; border-bottom: 1px solid var(--line); font-size: 17px; font-weight: 650 }
-.title { min-width: 0; flex: 1 }
-h1, p, h2 { margin: 0 }
-h1 { font-size: 17px }
-p, footer, h2 { color: var(--muted); font-size: 13px; font-weight: 450 }
-h1, #details { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-#details { margin-top: 4px }
-h2 { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .12em; padding: 24px 22px 10px }
-#count { background: #273344; color: #c7d2df; border-radius: 6px; padding: 2px 6px; letter-spacing: normal }
-nav { overflow: auto; padding: 2px 10px; flex: 1 }
+#dismiss { display: none }
+body { margin: 0; height: 100dvh; display: flex }
+aside, main { min-width: 0; display: flex; flex-direction: column }
+aside { width: clamp(240px, 25vw, 340px); background: var(--sidebar); border-right: 1px solid var(--hover) }
+main { flex: 1 }
+h1, h2, p, dd { margin: 0 }
+header {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) 34px;
+  align-items: center;
+  min-height: 46px;
+  padding: 6px;
+  gap: 6px;
+}
+header :is(h1, h2) {
+  grid-column: 2;
+  text-align: center;
+  font-size: 1rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 button {
-  background: #202b39; color: inherit; border: 1px solid #354354; border-radius: 8px;
-  padding: 8px 12px; cursor: pointer; font: 550 13px system-ui, sans-serif;
+  background: var(--button);
+  color: inherit;
+  border: none;
+  border-radius: 9px;
+  min-height: 34px;
+  padding: 5px 16px;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
 }
-button:hover:enabled { background: #2a384a }
-button:focus-visible { outline: 2px solid var(--mint); outline-offset: -2px }
-button:disabled { opacity: .55; cursor: default }
+button:hover:enabled { background: var(--selected) }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
+button:disabled { cursor: default }
+button:disabled:not(nav button) { opacity: .4 }
+svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.icon { padding: 0; display: grid; place-items: center; background: transparent }
+.icon[aria-expanded=true] { background: var(--button) }
+nav { overflow: auto; padding: 6px }
 nav button {
-  text-align: left; width: 100%; padding: 12px; background: transparent; margin-bottom: 4px;
-  border-color: transparent; font-size: 14px; display: grid; gap: 5px; overflow-wrap: anywhere;
+  text-align: left;
+  width: 100%;
+  padding: 8px 20px;
+  background: transparent;
+  display: grid;
+  gap: 5px;
+  overflow-wrap: anywhere;
 }
-nav button[aria-pressed=true] { border-color: #32605f; background: #183637 }
-nav small { font-size: 12px; font-weight: 450; color: var(--muted) }
-nav small::before, #state::before {
-  content: ""; display: inline-block; width: 7px; height: 7px;
-  background: currentColor; margin-right: 7px; border-radius: 50%; vertical-align: 1px;
-}
-nav button:enabled small::before, #state.live { color: var(--mint) }
-nav button:enabled.attention small, nav button:enabled.attention small::before, #broker { color: #ffce80 }
-#broker { padding: 16px 22px }
+nav button:hover:enabled { background: var(--hover) }
+nav button[aria-pressed=true], nav button[aria-pressed=true]:hover { background: var(--selected) }
+nav small { font-size: inherit; font-weight: 400; color: color-mix(in srgb, currentColor 65%, transparent) }
+nav .attention small, #broker.error { color: var(--warning) }
+nav .failed small { color: var(--error) }
+#broker { padding: 12px 24px; text-align: center; overflow-wrap: anywhere }
 #broker:empty { display: none }
-#stage {
-  flex: 1; min-height: 0; display: grid; place-items: center; position: relative;
-  background: radial-gradient(#202a38 .9px, transparent 1px) center / 20px 20px, #0b1018;
+#stage { flex: 1; min-height: 0; display: grid; place-items: center; position: relative; overflow: auto }
+canvas { position: absolute; width: 100%; height: 100%; object-fit: contain }
+#stage:fullscreen { background: black }
+#placeholder { text-align: center; padding: 20px; max-width: 420px; overflow-wrap: anywhere }
+#placeholder svg { width: 80px; height: 80px; stroke-width: 4; opacity: .32 }
+#heading { margin: 14px 0 6px; font-size: 1.5rem }
+#message, #state, #readonly, dt { opacity: .7 }
+#retry { margin-top: 20px; background: #1c71d8; color: white; border-radius: 24px; padding: 10px 24px }
+#retry:hover { background: #1a5fb4 }
+footer, #readonly { display: flex; align-items: center; gap: 8px }
+footer { padding: 8px }
+#state { margin-left: 6px }
+#readonly { margin-left: auto; white-space: nowrap }
+#close { color: var(--error); background: color-mix(in srgb, var(--error) 14%, transparent) }
+#close:hover { background: color-mix(in srgb, var(--error) 23%, transparent) }
+button:enabled:active { filter: brightness(.9) }
+dialog {
+  width: min(420px, 94vw);
+  background: var(--window);
+  color: inherit;
+  border: none;
+  border-radius: 16px;
+  padding: 0;
+  box-shadow: 0 12px 40px #0003;
 }
-canvas { position: absolute; width: 100%; height: 100%; object-fit: contain; background: #06090f }
-#placeholder { text-align: center; color: #6f859f; padding: 20px; max-width: 420px }
-#message { margin: 16px 0; font-size: 15px; line-height: 1.5 }
-footer { min-height: 52px; padding: 0 16px 0 20px; border-top: 1px solid var(--line) }
-#format { margin-left: auto; font-variant-numeric: tabular-nums }
-#fullscreen { padding: 6px; background: transparent; display: grid; border-color: transparent }
+dialog::backdrop { background: #0005 }
+dialog .icon, #dismiss { border-radius: 50%; background: var(--button) }
+dl { margin: 8px 20px 20px; background: var(--card); border-radius: 12px; box-shadow: 0 1px 3px #0002 }
+dl div { padding: 12px 16px; overflow-wrap: anywhere }
+dl div + div { border-top: 1px solid var(--button) }
+dt { font-size: .9rem; margin-bottom: 3px }
 @media (max-width: 700px) {
-  body { grid-template-columns: 1fr; grid-template-rows: auto 1fr }
-  aside { border: 0; border-bottom: 1px solid var(--line) }
-  header { min-height: 60px; padding: 0 14px }
-  aside header { border-bottom: 0 }
-  h2 { display: none }
-  nav { display: flex; gap: 6px; padding-bottom: 6px }
-  nav button { min-width: 150px; max-width: 190px; padding: 8px; max-height: 90px; overflow: auto }
-  #broker { padding: 6px 16px }
+  aside { width: 100%; border: none }
+  aside:not([hidden]) + main { display: none }
+  #dismiss { display: grid }
+}
+@media (max-width: 400px) {
+  footer { flex-wrap: wrap }
+  footer button { padding-inline: 10px }
+  #state { margin-left: 0; font-size: .9rem }
 }
