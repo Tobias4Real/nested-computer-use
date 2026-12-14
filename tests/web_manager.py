@@ -43,13 +43,13 @@ def frame(stream):
     return (width, height), reset, data
 
 
-def decode(stream, expected, count=1, codec=None):
+def decode(stream, expected, count=1, codec=None, initial=None):
     codec = codec or preferred
     assert stream.getheader("X-NCU-Codec") == codec, stream.getheaders()
     assert stream.getheader("X-NCU-Backend") == expected_backend, stream.getheaders()
     packets = []
     for index in range(count):
-        dims, reset, data = frame(stream)
+        dims, reset, data = initial if index == 0 and initial else frame(stream)
         assert dims == expected and reset == (index == 0), (dims, reset)
         packets.append(data)
     if options.vulkan and codec == "h264" and count > 60:
@@ -81,6 +81,46 @@ def decode(stream, expected, count=1, codec=None):
             samples = [pixels[offset+i:offset+i+3] for i in (0, 3, 6)]
             assert any(max(abs(a-b) for a,b in zip(sample,color)) < 45
                        for sample in samples), (codec, color, samples)
+
+
+def check_idle(stream, session_id):
+    # The compositor can report initial damage just after the full capture.
+    dims, reset, _ = frame(stream)
+    assert dims == (900, 600) and reset
+    for _ in range(10):
+        start = time.monotonic()
+        dims, reset, key = frame(stream)
+        assert dims == (900, 600) and not reset
+        if time.monotonic() - start > .2:
+            break
+    else:
+        raise AssertionError("Desktop did not settle")
+    assert not select.select([stream], [], [], .5)[0], "Repeated idle refresh"
+    demuxer = "obu" if preferred == "av1" else "h264"
+    command = ["ffmpeg", "-hide_banner", "-xerror", "-f", demuxer, "-i", "pipe:0"]
+    trace = subprocess.run(
+        [*command, "-c:v", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"],
+        input=key, stderr=subprocess.PIPE, timeout=8, check=True,
+    ).stderr.splitlines()
+
+    def field(name):
+        return int(next(line for line in trace if name in line).split()[-1])
+
+    if preferred == "av1":
+        assert field(b"base_q_idx") == 30
+    else:
+        assert 26 + field(b"pic_init_qp_minus26") + field(b"slice_qp_delta") == 10
+
+    # Decode resumed motion using only the refinement as the initial reference.
+    call("launch_app", session_id=session_id,
+         argv=["/usr/bin/python3", str(ROOT / "tests/preview_fixture.py")])
+    packets = [key]
+    for _ in range(5):
+        dims, reset, data = frame(stream)
+        assert dims == (900, 600) and not reset
+        packets.append(data)
+    subprocess.run([*command, "-v", "error", "-f", "null", "-"],
+                   input=b"".join(packets), timeout=8, check=True)
 
 
 parser = argparse.ArgumentParser()
@@ -140,10 +180,16 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
             for key in ["attention", "epoch", "mode", "held_input"]:
                 assert before[key] == after[key], key
             request(Path(before["manifest"]), dict(op="resize", width=803, height=603, scale=1))
-            for _ in range(12):
-                dims, reset, _ = frame(stream)
+            # Drain frames queued while FFmpeg checked the preceding GOP.
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                dims, reset, data = frame(stream)
                 if dims == (803, 603):
                     assert reset
+                    if options.vulkan:
+                        # Both new slots must feed one continuous decoder after
+                        # the reset. A stale allocation or extra reset breaks it.
+                        decode(stream, dims, count=6, initial=(dims, reset, data))
                     break
             else:
                 raise AssertionError("Stream did not follow resize")
@@ -153,7 +199,10 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
             decode(stream, (803, 603))
         # Idle disconnect must free the slot without waiting for desktop damage.
         with get("/stream/" + second) as stream:
-            decode(stream, (900, 600))
+            if options.vulkan:
+                check_idle(stream, second)
+            else:
+                decode(stream, (900, 600))
         if options.codec == "auto":
             with get("/stream/" + first, **{"X-NCU-Codecs": "h264"}) as stream:
                 decode(stream, (803, 603), count=65 if options.vulkan else 5, codec="h264")

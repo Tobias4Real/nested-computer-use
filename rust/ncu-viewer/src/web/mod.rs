@@ -116,7 +116,9 @@ fn wait(peer: &TcpStream, fd: RawFd, events: i16, deadline: Option<Instant>) -> 
     ];
     loop {
         let timeout = deadline.map_or(-1, |t| {
-            t.saturating_duration_since(Instant::now()).as_millis() as i32
+            t.saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000) as i32
         });
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
         if rc < 0 {
@@ -136,6 +138,27 @@ fn wait(peer: &TcpStream, fd: RawFd, events: i16, deadline: Option<Instant>) -> 
             return Err(Error::other("Stream descriptor unavailable"));
         }
         return Ok(());
+    }
+}
+
+// Keep capture starts on an absolute schedule. Small overruns consume
+// slack in the next period. Rebase after idle or a stall instead of
+// replaying missed ticks in a burst.
+struct Pacer(Instant);
+
+impl Pacer {
+    const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 30);
+
+    fn new() -> Self {
+        Self(Instant::now())
+    }
+
+    fn advance(&mut self, now: Instant) -> Instant {
+        if now >= self.0 + Self::PERIOD {
+            self.0 = now;
+        }
+        self.0 += Self::PERIOD;
+        self.0
     }
 }
 
@@ -333,11 +356,11 @@ impl Server {
             capture.require_dma();
         }
         let mut encoder: Option<Encoder> = None;
-        let mut direct = None;
+        let mut direct: Option<vulkan::Vulkan> = None;
         let initial = (codec, candidates.clone());
         let mut started = false;
+        let mut pacer = Pacer::new();
         'capture: loop {
-            let next = Instant::now() + Duration::from_secs_f64(1.0 / 30.0);
             let frame =
                 match capture.next(|fd, deadline| wait(&client, fd, libc::POLLIN, deadline)) {
                     Ok(frame) => frame,
@@ -355,26 +378,29 @@ impl Server {
                     ),
                     Err(e) => return Err(e),
                 };
+            let next = pacer.advance(Instant::now());
             // Negotiate before committing the response. A failed encoder
             // can retry the same frame without reacquiring the preview slot.
             let packet = loop {
                 let result = if frame.dma.is_some() {
-                    vulkan::Vulkan::packet(&mut direct, &client, &frame, codec, node)
+                    match vulkan::Vulkan::new(&frame, codec, node) {
+                        Ok(video) => direct.insert(video).first(&mut client, &frame),
+                        Err(e) => Err(e),
+                    }
                 } else {
-                    direct.take();
                     Encoder::packet(&mut encoder, &client, &frame, codec, node, software)
                 };
                 match result {
                     Ok(packet) => break packet,
                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
                     Err(e) if !started => {
+                        direct.take();
                         eprintln!("ncu web: {} failed: {e}", codec.name());
                         if let Some(next) = candidates.next() {
                             codec = next;
                             continue;
                         }
                         if frame.dma.is_some() && self.backend == Backend::Auto {
-                            direct.take();
                             capture.use_shm();
                             (codec, candidates) = initial.clone();
                             continue 'capture;
@@ -414,6 +440,33 @@ impl Server {
             }
             client.write_all(packet)?;
             thread::sleep(next.saturating_duration_since(Instant::now()));
+            if let Some(video) = direct {
+                return video.stream(&mut client, capture, node, pacer);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacing_does_not_accumulate_wakeup_delay() {
+        let start = Instant::now();
+        let mut pacer = Pacer(start);
+        for tick in 1..=90 {
+            let late = start + Pacer::PERIOD * (tick - 1) + Duration::from_millis(6);
+            assert_eq!(pacer.advance(late), start + Pacer::PERIOD * tick);
+        }
+    }
+
+    #[test]
+    fn pacing_resumes_without_a_backlog_after_idle() {
+        let mut pacer = Pacer::new();
+        let resumed = Instant::now() + Duration::from_secs(60);
+        assert_eq!(pacer.advance(resumed), resumed + Pacer::PERIOD);
+        let stalled = resumed + Pacer::PERIOD * 2;
+        assert_eq!(pacer.advance(stalled), stalled + Pacer::PERIOD);
     }
 }

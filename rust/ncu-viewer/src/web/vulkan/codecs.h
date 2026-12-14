@@ -1,6 +1,6 @@
 // One reference, no reordering. Quantizers are on different scales (0..255
 // for AV1 and 0..51 for AVC). Reset every two seconds of active capture.
-enum { AV_Q = 90, H_Q = 23, GOP = 60 };
+enum { AV_Q = 90, H_Q = 23, AV_IDLE_Q = 30, H_IDLE_Q = 10, GOP = 60 };
 
 static bool hd(const struct video *v) {
     return v->coded.width <= 1920 && v->coded.height <= 1088;
@@ -75,7 +75,8 @@ static bool parameters(struct video *v) {
     return true;
 }
 
-static void record_av1(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoReferenceSlotInfoKHR slots[2]) {
+static void record_av1(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoReferenceSlotInfoKHR slots[2],
+                        uint32_t q) {
     uint32_t n = v->frame % GOP, cur = n % 2, prev = cur ^ 1;
     // Describe the single tile explicitly. Some drivers do not advertise
     // support for uniform_tile_spacing_flag even with one tile.
@@ -83,7 +84,7 @@ static void record_av1(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoRef
     uint16_t width = (v->coded.width - 1) / 64, height = (v->coded.height - 1) / 64;
     StdVideoAV1TileInfo tile = {.TileCols = 1, .TileRows = 1, .pMiColStarts = cols, .pMiRowStarts = rows,
                                 .pWidthInSbsMinus1 = &width, .pHeightInSbsMinus1 = &height};
-    StdVideoAV1Quantization quant = {.base_q_idx = AV_Q};
+    StdVideoAV1Quantization quant = {.base_q_idx = q};
     StdVideoAV1LoopFilter filter = {0};
     StdVideoAV1GlobalMotion motion = {0};
     StdVideoAV1CDEF cdef = {0};
@@ -109,7 +110,7 @@ static void record_av1(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoRef
                                         .pCDEF = &cdef,
                                         .pLoopRestoration = &restoration};
     VkVideoEncodeAV1PictureInfoKHR info = {
-        T(VIDEO_ENCODE_AV1_PICTURE_INFO_KHR), .pStdPictureInfo = &pic, .constantQIndex = AV_Q,
+        T(VIDEO_ENCODE_AV1_PICTURE_INFO_KHR), .pStdPictureInfo = &pic, .constantQIndex = q,
         .predictionMode = n ? VK_VIDEO_ENCODE_AV1_PREDICTION_MODE_SINGLE_REFERENCE_KHR
                             : VK_VIDEO_ENCODE_AV1_PREDICTION_MODE_INTRA_ONLY_KHR,
         .rateControlGroup = n ? VK_VIDEO_ENCODE_AV1_RATE_CONTROL_GROUP_PREDICTIVE_KHR
@@ -128,10 +129,11 @@ static void record_av1(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoRef
         slots[i].pNext = &refs[i];
     }
     encode->pNext = &info;
-    v->CmdEncodeVideoKHR(v->encode.cmd, encode);
+    v->CmdEncodeVideoKHR(v->encode_cmd, encode);
 }
 
-static void record_h264(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoReferenceSlotInfoKHR slots[2]) {
+static void record_h264(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoReferenceSlotInfoKHR slots[2],
+                        uint32_t q) {
     uint32_t n = v->frame % GOP, cur = n % 2;
     StdVideoEncodeH264ReferenceListsInfo list = {0};
     memset(list.RefPicList0, STD_VIDEO_H264_NO_REFERENCE_PICTURE, sizeof(list.RefPicList0));
@@ -146,7 +148,7 @@ static void record_h264(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoRe
                                          .pRefLists = &list};
     StdVideoEncodeH264SliceHeader slice = {.slice_type =
                                                n ? STD_VIDEO_H264_SLICE_TYPE_P : STD_VIDEO_H264_SLICE_TYPE_I};
-    VkVideoEncodeH264NaluSliceInfoKHR nal = {T(VIDEO_ENCODE_H264_NALU_SLICE_INFO_KHR), .constantQp = H_Q,
+    VkVideoEncodeH264NaluSliceInfoKHR nal = {T(VIDEO_ENCODE_H264_NALU_SLICE_INFO_KHR), .constantQp = q,
                                              .pStdSliceHeader = &slice};
     VkVideoEncodeH264PictureInfoKHR info = {T(VIDEO_ENCODE_H264_PICTURE_INFO_KHR), .naluSliceEntryCount = 1,
                                             .pNaluSliceEntries = &nal, .pStdPictureInfo = &pic};
@@ -159,5 +161,5 @@ static void record_h264(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoRe
         slots[i].pNext = &refs[i];
     }
     encode->pNext = &info;
-    v->CmdEncodeVideoKHR(v->encode.cmd, encode);
+    v->CmdEncodeVideoKHR(v->encode_cmd, encode);
 }

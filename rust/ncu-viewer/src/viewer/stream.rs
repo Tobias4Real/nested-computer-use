@@ -8,7 +8,7 @@ use super::{
 use std::{
     io::{self, Error},
     os::{
-        fd::{BorrowedFd, IntoRawFd, RawFd},
+        fd::{AsFd, BorrowedFd, IntoRawFd, RawFd},
         unix::net::UnixStream,
     },
     ptr::null_mut,
@@ -30,7 +30,8 @@ pub(crate) struct Capture {
     generation: u64,
     events: Box<Events>,
     frame: *mut Proxy,
-    buffer: Option<Allocation>,
+    buffers: [Option<Allocation>; 2],
+    slot: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -44,7 +45,9 @@ pub(crate) struct Format {
 pub(crate) struct Frame<'a> {
     pub format: Format,
     pub stride: usize,
-    pub dma: Option<BorrowedFd<'a>>,
+    pub dma: Option<[BorrowedFd<'a>; 2]>,
+    pub slot: usize,
+    pub presented: Duration,
     pub generation: u64,
     pub pixels: &'a [u8],
 }
@@ -56,7 +59,8 @@ impl Capture {
 
     pub fn use_shm(&mut self) {
         self.device = None;
-        self.buffer = None;
+        self.buffers = [None, None];
+        self.slot = 0;
     }
 
     pub fn connect(path: &str, node: Option<&str>) -> io::Result<Self> {
@@ -83,16 +87,22 @@ impl Capture {
                 linear: Vec::new(),
                 generation: 0,
                 frame: null_mut(),
-                buffer: None,
+                buffers: [None, None],
+                slot: 0,
             })
         }
     }
 
     pub fn next(
         &mut self,
-        wait: impl Fn(RawFd, Option<Instant>) -> io::Result<()>,
+        mut wait: impl FnMut(RawFd, Option<Instant>) -> io::Result<()>,
     ) -> io::Result<Frame<'_>> {
-        let mut full_copy = self.buffer.is_none();
+        // The stream collects the previous use of this slot before asking
+        // for it again. The other slot may still be encoding.
+        if self.buffers[1].is_some() {
+            self.slot ^= 1;
+        }
+        let mut full_copy = self.buffers[self.slot].is_none();
         let mut retries = 2;
         let mut deadline = Some(Instant::now() + Duration::from_secs(3));
         let mut inverted = false;
@@ -172,13 +182,16 @@ impl Capture {
                             if let Some((w, h, f)) = gpu.filter(|(_, _, f)| {
                                 self.device.is_some() && self.linear.contains(f)
                             }) {
-                                if !self.buffer.as_ref().is_some_and(|a| {
+                                if !self.buffers[self.slot].as_ref().is_some_and(|a| {
                                     !a.bo.is_null() && (a.width, a.height, a.format) == (w, h, f)
                                 }) {
-                                    self.buffer = self.linear_buffer(w, h, f);
-                                    if let Some(a) = &self.buffer {
+                                    self.buffers = [None, None];
+                                    self.slot = 0;
+                                    if let Some(pair) = self.linear_pair(w, h, f) {
+                                        self.params =
+                                            pair[0].create_buffer(self.dmabuf, &self.events);
+                                        self.buffers = pair.map(Some);
                                         self.generation += 1;
-                                        self.params = a.create_buffer(self.dmabuf, &self.events);
                                         full_copy = true;
                                         continue;
                                     }
@@ -186,7 +199,7 @@ impl Capture {
                             } else {
                                 self.device = None;
                             }
-                            if self.buffer.is_none() || self.device.is_none() {
+                            if self.buffers[self.slot].is_none() || self.device.is_none() {
                                 full_copy |= self.prepare_shm(shm)?;
                             }
                             self.copy(full_copy);
@@ -197,7 +210,17 @@ impl Capture {
                         {
                             zwp_linux_buffer_params_v1_destroy(object);
                             self.params = null_mut();
-                            self.buffer.as_mut().unwrap().buffer = buffer;
+                            self.buffers[self.slot].as_mut().unwrap().buffer = buffer;
+                            // Validate both wl_buffers before committing to Vulkan.
+                            if self.slot == 0 {
+                                self.slot = 1;
+                                self.params = self.buffers[1]
+                                    .as_ref()
+                                    .unwrap()
+                                    .create_buffer(self.dmabuf, &self.events);
+                                continue;
+                            }
+                            self.slot = 0;
                             self.copy(true);
                             copied = true;
                         }
@@ -223,7 +246,8 @@ impl Capture {
                             if !self.params.is_null() {
                                 zwp_linux_buffer_params_v1_destroy(self.params);
                                 self.params = null_mut();
-                                self.buffer = None;
+                                self.buffers = [None, None];
+                                self.slot = 0;
                             }
                             if retries == 0 {
                                 self.use_shm();
@@ -233,12 +257,21 @@ impl Capture {
                             copied = false;
                             deadline = Some(Instant::now() + Duration::from_secs(3));
                         }
-                        ZwlrScreencopyFrameV1Ready { .. } if copied => {
+                        ZwlrScreencopyFrameV1Ready {
+                            tv_sec_hi,
+                            tv_sec_lo,
+                            tv_nsec,
+                            ..
+                        } if copied => {
                             zwlr_screencopy_frame_v1_destroy(self.frame);
                             self.frame = null_mut();
-                            let a = self.buffer.as_ref().unwrap();
-                            // The borrow prevents reuse while encoding. DMA-BUF consumers
-                            // also wait for the compositor's implicit writer fence.
+                            let a = self.buffers[self.slot].as_ref().unwrap();
+                            let dma = self.buffers[1].as_ref().map(|second| {
+                                [
+                                    self.buffers[0].as_ref().unwrap().fds[0].as_fd(),
+                                    second.fds[0].as_fd(),
+                                ]
+                            });
                             return Ok(Frame {
                                 format: Format {
                                     width: a.width,
@@ -248,7 +281,12 @@ impl Capture {
                                 },
                                 stride: a.stride as usize,
                                 generation: self.generation,
-                                dma: a.fds.first().map(std::os::fd::AsFd::as_fd),
+                                slot: self.slot,
+                                presented: Duration::new(
+                                    (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo),
+                                    tv_nsec,
+                                ),
+                                dma,
                                 pixels: if a.bo.is_null() {
                                     std::slice::from_raw_parts(a.pixels.cast(), a.size)
                                 } else {
@@ -265,6 +303,13 @@ impl Capture {
                 }
             }
         }
+    }
+
+    // Both imports use the same shader push constants, including stride.
+    unsafe fn linear_pair(&self, w: u32, h: u32, f: u32) -> Option<[Allocation; 2]> {
+        let first = self.linear_buffer(w, h, f)?;
+        let second = self.linear_buffer(w, h, f)?;
+        (first.stride == second.stride).then_some([first, second])
     }
 
     unsafe fn linear_buffer(&self, w: u32, h: u32, f: u32) -> Option<Allocation> {
@@ -293,13 +338,15 @@ impl Capture {
             ));
         }
         self.device = None;
+        self.buffers[1] = None;
+        self.slot = 0;
         let (w, h, stride, f) = offer.ok_or_else(|| Error::other("No SHM offer"))?;
-        if self.buffer.as_ref().is_some_and(|a| {
+        if self.buffers[self.slot].as_ref().is_some_and(|a| {
             a.bo.is_null() && (a.width, a.height, a.stride, a.format) == (w, h, stride, f)
         }) {
             return Ok(false);
         }
-        self.buffer = Some(
+        self.buffers[self.slot] = Some(
             Allocation::shm(self.shm, w, h, stride, f)
                 .ok_or_else(|| Error::other("Unsupported SHM format"))?,
         );
@@ -307,7 +354,7 @@ impl Capture {
     }
 
     unsafe fn copy(&self, full: bool) {
-        let buffer = self.buffer.as_ref().unwrap().buffer;
+        let buffer = self.buffers[self.slot].as_ref().unwrap().buffer;
         if full {
             zwlr_screencopy_frame_v1_copy(self.frame, buffer);
         } else {
@@ -320,7 +367,7 @@ impl Drop for Capture {
     fn drop(&mut self) {
         unsafe {
             destroy(&mut self.frame);
-            self.buffer.take();
+            self.buffers = [None, None];
             destroy(&mut self.params);
             destroy(&mut self.dmabuf);
             destroy(&mut self.manager);

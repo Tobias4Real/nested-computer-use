@@ -1,5 +1,5 @@
 // Direct Vulkan Video backend. The Rust stream worker owns one of these per
-// capture allocation. All Vulkan handles are private to that thread.
+// capture pair. All Vulkan handles are private to that thread.
 #define _GNU_SOURCE
 #include <vulkan/vulkan.h>
 #include <stdbool.h>
@@ -49,7 +49,15 @@ struct queue {
     uint32_t family;
     VkQueue handle;
     VkCommandPool pool;
+    VkQueryPool timestamps;
+    uint32_t timestamp_bits;
+};
+struct source {
+    struct buffer input, yuv;
+    struct image image;
+    VkDescriptorSet set;
     VkCommandBuffer cmd;
+    VkSemaphore ready;
 };
 struct geometry {
     uint32_t width, height, stride, pitch, rows, rgba, inverted;
@@ -62,12 +70,14 @@ struct video {
     VIDEO_FUNCTIONS(DECLARE)
 #undef DECLARE
     struct queue compute, encode;
+    struct source sources[2], *prepared, *active;
+    VkCommandBuffer encode_cmd;
     VkFence fence;
-    VkSemaphore ready;
+    bool pending, refining;
+    float timestamp_period;
     VkQueryPool query;
     VkDescriptorSetLayout layout;
     VkDescriptorPool pool;
-    VkDescriptorSet set;
     VkPipelineLayout pipeline_layout;
     VkPipeline pipeline;
     VkVideoSessionKHR session;
@@ -77,12 +87,12 @@ struct video {
     VkVideoEncodeH264ProfileInfoKHR h264;
     VkVideoEncodeAV1ProfileInfoKHR av1;
     VkVideoProfileListInfoKHR profiles;
-    struct buffer input, yuv, output;
-    struct image src, dpb;
+    struct buffer output;
+    struct image dpb;
     struct geometry geo;
     VkExtent2D coded;
     bool is_av1;
-    uint32_t frame;
+    uint32_t frame, idle_q;
     uint8_t header[4096];
     size_t header_size;
     void *mapped;
@@ -94,7 +104,7 @@ static uint32_t align_up(uint32_t x, uint32_t a) {
     return (x + a - 1) / a * a;
 }
 
-static bool open_device(struct video *v, uint32_t major, uint32_t minor) {
+static bool open_device(struct video *v, uint32_t major, uint32_t minor, bool timing) {
     VkApplicationInfo app = {T(APPLICATION_INFO), .pApplicationName = "NCU",
                              .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo info = {T(INSTANCE_CREATE_INFO), .pApplicationInfo = &app};
@@ -109,6 +119,7 @@ static bool open_device(struct video *v, uint32_t major, uint32_t minor) {
         if (drm.hasRender && drm.renderMajor == major && drm.renderMinor == minor &&
             p.properties.apiVersion >= VK_API_VERSION_1_3) {
             v->gpu = devices[i];
+            v->timestamp_period = p.properties.limits.timestampPeriod;
             break;
         }
     }
@@ -177,14 +188,18 @@ static bool open_device(struct video *v, uint32_t major, uint32_t minor) {
         vkGetDeviceQueue(v->dev, q->family, 0, &q->handle);
         VkCommandPoolCreateInfo pool = {T(COMMAND_POOL_CREATE_INFO), .queueFamilyIndex = q->family};
         CHECK(vkCreateCommandPool(v->dev, &pool, NULL, &q->pool));
-        VkCommandBufferAllocateInfo alloc = {T(COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = q->pool,
-                                             .commandBufferCount = 1};
-        CHECK(vkAllocateCommandBuffers(v->dev, &alloc, &q->cmd));
+        q->timestamp_bits = families[q->family].queueFamilyProperties.timestampValidBits;
+        if (timing && q->timestamp_bits) {
+            VkQueryPoolCreateInfo times = {T(QUERY_POOL_CREATE_INFO), .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                           .queryCount = 4};
+            CHECK(vkCreateQueryPool(v->dev, &times, NULL, &q->timestamps));
+        }
     }
+    VkCommandBufferAllocateInfo alloc = {T(COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = v->encode.pool,
+                                         .commandBufferCount = 1};
+    CHECK(vkAllocateCommandBuffers(v->dev, &alloc, &v->encode_cmd));
     VkFenceCreateInfo fence = {T(FENCE_CREATE_INFO)};
     CHECK(vkCreateFence(v->dev, &fence, NULL, &v->fence));
-    VkSemaphoreCreateInfo sem = {T(SEMAPHORE_CREATE_INFO)};
-    CHECK(vkCreateSemaphore(v->dev, &sem, NULL, &v->ready));
     return true;
 }
 
@@ -311,6 +326,7 @@ static bool session(struct video *v) {
         REQUIRE(a.maxSingleReferenceCount && (a.singleReferenceNameMask & 1) &&
                 (a.superblockSizes & VK_VIDEO_ENCODE_AV1_SUPERBLOCK_SIZE_64_BIT_KHR));
         REQUIRE(!a.requiresGopRemainingFrames && a.minQIndex <= AV_Q && a.maxQIndex >= AV_Q);
+        v->idle_q = a.minQIndex > AV_IDLE_Q ? a.minQIndex : AV_IDLE_Q;
         REQUIRE(a.codedPictureAlignment.width && a.codedPictureAlignment.height);
         v->coded = (VkExtent2D){align_up(g->width, a.codedPictureAlignment.width),
                                 align_up(g->height, a.codedPictureAlignment.height)};
@@ -321,6 +337,7 @@ static bool session(struct video *v) {
     } else {
         REQUIRE(h.maxPPictureL0ReferenceCount && !h.requiresGopRemainingFrames && h.minQp <= H_Q &&
                 h.maxQp >= H_Q);
+        v->idle_q = h.minQp > H_IDLE_Q ? h.minQp : H_IDLE_Q;
         v->coded = (VkExtent2D){align_up(g->width, 16), align_up(g->height, 16)};
         REQUIRE(v->coded.width * v->coded.height <= 36864 * 256 && v->coded.width <= 8192 &&
                 v->coded.height <= 8192);
@@ -387,24 +404,10 @@ static bool pipeline(struct video *v, const uint32_t *code, size_t len) {
     VkDescriptorSetLayoutCreateInfo layout = {T(DESCRIPTOR_SET_LAYOUT_CREATE_INFO), .bindingCount = 2,
                                               .pBindings = bindings};
     CHECK(vkCreateDescriptorSetLayout(v->dev, &layout, NULL, &v->layout));
-    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
-    VkDescriptorPoolCreateInfo pool = {T(DESCRIPTOR_POOL_CREATE_INFO), .maxSets = 1, .poolSizeCount = 1,
+    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
+    VkDescriptorPoolCreateInfo pool = {T(DESCRIPTOR_POOL_CREATE_INFO), .maxSets = 2, .poolSizeCount = 1,
                                        .pPoolSizes = &size};
     CHECK(vkCreateDescriptorPool(v->dev, &pool, NULL, &v->pool));
-    VkDescriptorSetAllocateInfo alloc = {T(DESCRIPTOR_SET_ALLOCATE_INFO), .descriptorPool = v->pool,
-                                         .descriptorSetCount = 1, .pSetLayouts = &v->layout};
-    CHECK(vkAllocateDescriptorSets(v->dev, &alloc, &v->set));
-    VkDescriptorBufferInfo buffers[] = {{v->input.handle, 0, VK_WHOLE_SIZE},
-                                        {v->yuv.handle, 0, VK_WHOLE_SIZE}};
-    VkWriteDescriptorSet writes[2];
-    for (uint32_t i = 0; i < 2; i++)
-        writes[i] = (VkWriteDescriptorSet){T(WRITE_DESCRIPTOR_SET),
-                                           .dstSet = v->set,
-                                           .dstBinding = i,
-                                           .descriptorCount = 1,
-                                           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                           .pBufferInfo = &buffers[i]};
-    vkUpdateDescriptorSets(v->dev, 2, writes, 0, NULL);
     VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(v->geo)};
     VkPipelineLayoutCreateInfo pl = {T(PIPELINE_LAYOUT_CREATE_INFO), .setLayoutCount = 1,
                                      .pSetLayouts = &v->layout, .pushConstantRangeCount = 1,
@@ -426,10 +429,10 @@ static bool pipeline(struct video *v, const uint32_t *code, size_t len) {
 // Ownership of the linear DMA-BUF alternates between wlroots and compute.
 // The caller polls the implicit writer fence before submission. The encode
 // fence covers the release, so the next capture can reuse this buffer.
-static void ownership(struct video *v, bool acquire) {
+static void ownership(struct video *v, struct source *src, bool acquire) {
     VkBufferMemoryBarrier2 b = {
         T(BUFFER_MEMORY_BARRIER_2),
-        .buffer = v->input.handle,
+        .buffer = src->input.handle,
         .size = VK_WHOLE_SIZE,
         .srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_FOREIGN_EXT : v->compute.family,
         .dstQueueFamilyIndex = acquire ? v->compute.family : VK_QUEUE_FAMILY_FOREIGN_EXT,
@@ -438,7 +441,7 @@ static void ownership(struct video *v, bool acquire) {
         .dstStageMask = acquire ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : 0,
         .dstAccessMask = acquire ? VK_ACCESS_2_SHADER_READ_BIT : 0};
     VkDependencyInfo dep = {T(DEPENDENCY_INFO), .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
-    vkCmdPipelineBarrier2(v->compute.cmd, &dep);
+    vkCmdPipelineBarrier2(src->cmd, &dep);
 }
 
 static void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to) {
@@ -464,44 +467,96 @@ static void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, V
     vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-static bool convert(struct video *v) {
-    VkCommandBuffer cmd = v->compute.cmd;
+// Two query indices per slot. Never reset a pending frame's timestamps
+// when the next conversion is already running on the other queue.
+static void timestamp(struct video *v, struct queue *q, VkCommandBuffer cmd, struct source *src, bool end) {
+    if (!q->timestamps)
+        return;
+    uint32_t first = 2 * (src - v->sources);
+    if (!end)
+        vkCmdResetQueryPool(cmd, q->timestamps, first, 2);
+    VkPipelineStageFlags2 stage =
+        end ? VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    vkCmdWriteTimestamp2(cmd, stage, q->timestamps, first + end);
+}
+
+static uint64_t elapsed_ns(struct video *v, struct queue *q) {
+    uint64_t ticks[2];
+    if (!q->timestamps || vkGetQueryPoolResults(v->dev, q->timestamps, 2 * (v->active - v->sources), 2,
+                                                sizeof(ticks), ticks, sizeof(*ticks),
+                                                VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return 0;
+    uint64_t mask = UINT64_MAX >> (64 - q->timestamp_bits);
+    return ((ticks[1] - ticks[0]) & mask) * (double)v->timestamp_period;
+}
+
+static bool source_init(struct video *v, struct source *src, int fd) {
+    if (!buffer(v, &src->input, (VkDeviceSize)v->geo.stride * 4 * v->geo.height,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, fd) ||
+        !buffer(v, &src->yuv, (VkDeviceSize)v->geo.pitch * v->geo.rows * 3 / 2,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, -1) ||
+        !image(v, &src->image, false))
+        return false;
+    VkSemaphoreCreateInfo sem = {T(SEMAPHORE_CREATE_INFO)};
+    CHECK(vkCreateSemaphore(v->dev, &sem, NULL, &src->ready));
+    VkCommandBufferAllocateInfo cb = {T(COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = v->compute.pool,
+                                      .commandBufferCount = 1};
+    CHECK(vkAllocateCommandBuffers(v->dev, &cb, &src->cmd));
+    VkDescriptorSetAllocateInfo alloc = {T(DESCRIPTOR_SET_ALLOCATE_INFO), .descriptorPool = v->pool,
+                                         .descriptorSetCount = 1, .pSetLayouts = &v->layout};
+    CHECK(vkAllocateDescriptorSets(v->dev, &alloc, &src->set));
+    VkDescriptorBufferInfo buffers[] = {{src->input.handle, 0, VK_WHOLE_SIZE},
+                                        {src->yuv.handle, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet writes[2];
+    for (uint32_t i = 0; i < 2; i++)
+        writes[i] = (VkWriteDescriptorSet){T(WRITE_DESCRIPTOR_SET),
+                                           .dstSet = src->set,
+                                           .dstBinding = i,
+                                           .descriptorCount = 1,
+                                           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                           .pBufferInfo = &buffers[i]};
+    vkUpdateDescriptorSets(v->dev, 2, writes, 0, NULL);
+    VkCommandBuffer cmd = src->cmd;
     VkCommandBufferBeginInfo begin = {T(COMMAND_BUFFER_BEGIN_INFO)};
     CHECK(vkBeginCommandBuffer(cmd, &begin));
-    ownership(v, true);
+    timestamp(v, &v->compute, cmd, src, false);
+    ownership(v, src, true);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipeline_layout, 0, 1, &v->set, 0, NULL);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipeline_layout, 0, 1, &src->set, 0, NULL);
     vkCmdPushConstants(cmd, v->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(v->geo), &v->geo);
     uint32_t w = v->geo.pitch, h = v->geo.rows;
     vkCmdDispatch(cmd, (w + 31) / 32, (h + 15) / 16, 1);
-    ownership(v, false);
+    ownership(v, src, false);
     VkMemoryBarrier2 b = {T(MEMORY_BARRIER_2), .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                           .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
                           .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                           .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
     VkDependencyInfo dep = {T(DEPENDENCY_INFO), .memoryBarrierCount = 1, .pMemoryBarriers = &b};
     vkCmdPipelineBarrier2(cmd, &dep);
-    transition(cmd, v->src.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    transition(cmd, src->image.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy planes[] = {
         {.imageSubresource = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}},
         {.bufferOffset = w * h,
          .imageSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1},
          .imageExtent = {w / 2, h / 2, 1}}};
-    vkCmdCopyBufferToImage(cmd, v->yuv.handle, v->src.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2,
+    vkCmdCopyBufferToImage(cmd, src->yuv.handle, src->image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2,
                            planes);
+    timestamp(v, &v->compute, cmd, src, true);
     CHECK(vkEndCommandBuffer(cmd));
     return true;
 }
 
-static bool record(struct video *v) {
-    VkCommandBuffer cmd = v->encode.cmd;
+static bool record(struct video *v, bool refine) {
+    VkCommandBuffer cmd = v->encode_cmd;
     CHECK(vkResetCommandPool(v->dev, v->encode.pool, 0));
     VkCommandBufferBeginInfo start = {T(COMMAND_BUFFER_BEGIN_INFO),
                                       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkBeginCommandBuffer(cmd, &start));
+    timestamp(v, &v->encode, cmd, v->active, false);
     vkCmdResetQueryPool(cmd, v->query, 0, 1);
-    transition(cmd, v->src.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-               VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR);
+    if (!refine)
+        transition(cmd, v->active->image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR);
     transition(cmd, v->dpb.handle,
                v->frame ? VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR : VK_IMAGE_LAYOUT_UNDEFINED,
                VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR);
@@ -534,15 +589,15 @@ static bool record(struct video *v) {
                                 .dstBufferRange = OUTPUT_SIZE,
                                 .srcPictureResource = {T(VIDEO_PICTURE_RESOURCE_INFO_KHR),
                                                        .codedExtent = v->coded,
-                                                       .imageViewBinding = v->src.view},
+                                                       .imageViewBinding = v->active->image.view},
                                 .pSetupReferenceSlot = &slots[cur],
                                 .referenceSlotCount = n ? 1 : 0,
                                 .pReferenceSlots = n ? &slots[prev] : NULL};
     vkCmdBeginQuery(cmd, v->query, 0, 0);
     if (v->is_av1)
-        record_av1(v, &enc, slots);
+        record_av1(v, &enc, slots, refine ? v->idle_q : AV_Q);
     else
-        record_h264(v, &enc, slots);
+        record_h264(v, &enc, slots, refine ? v->idle_q : H_Q);
     vkCmdEndQuery(cmd, v->query, 0);
     VkVideoEndCodingInfoKHR end = {T(VIDEO_END_CODING_INFO_KHR)};
     v->CmdEndVideoCodingKHR(cmd, &end);
@@ -552,27 +607,62 @@ static bool record(struct video *v) {
                           .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
     VkDependencyInfo dep = {T(DEPENDENCY_INFO), .memoryBarrierCount = 1, .pMemoryBarriers = &b};
     vkCmdPipelineBarrier2(cmd, &dep);
+    timestamp(v, &v->encode, cmd, v->active, true);
     CHECK(vkEndCommandBuffer(cmd));
     return true;
 }
 
-bool ncu_video_encode(struct video *v, const uint8_t **header, size_t *header_len, const uint8_t **bytes,
-                      size_t *len) {
-    if (!record(v))
+// The encoder, DPB, feedback query and bitstream have one owner at a time.
+// The other slot may execute its conversion independently in the meantime.
+bool ncu_video_prepare(struct video *v, uint32_t slot) {
+    REQUIRE(slot < COUNT(v->sources) && !v->prepared);
+    struct source *src = &v->sources[slot];
+    REQUIRE(!v->pending || v->active != src);
+    VkSubmitInfo compute = {T(SUBMIT_INFO), .commandBufferCount = 1, .pCommandBuffers = &src->cmd,
+                            .signalSemaphoreCount = 1, .pSignalSemaphores = &src->ready};
+    CHECK(vkQueueSubmit(v->compute.handle, 1, &compute, VK_NULL_HANDLE));
+    v->prepared = src;
+    return true;
+}
+
+bool ncu_video_submit(struct video *v, bool refine) {
+    REQUIRE(!v->pending);
+    if (refine) {
+        // Reuse the last source in encode layout without reading either DMA-BUF.
+        REQUIRE(v->active && !v->prepared);
+        v->frame = GOP;
+    } else {
+        REQUIRE(v->prepared);
+        v->active = v->prepared;
+        v->prepared = NULL;
+    }
+    if (!record(v, refine))
         return false;
-    VkSubmitInfo compute = {T(SUBMIT_INFO), .commandBufferCount = 1, .pCommandBuffers = &v->compute.cmd,
-                            .signalSemaphoreCount = 1, .pSignalSemaphores = &v->ready};
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo video = {T(SUBMIT_INFO),
-                          .waitSemaphoreCount = 1,
-                          .pWaitSemaphores = &v->ready,
+                          .waitSemaphoreCount = refine ? 0 : 1,
+                          .pWaitSemaphores = &v->active->ready,
                           .pWaitDstStageMask = &stage,
                           .commandBufferCount = 1,
-                          .pCommandBuffers = &v->encode.cmd};
+                          .pCommandBuffers = &v->encode_cmd};
     CHECK(vkResetFences(v->dev, 1, &v->fence));
-    CHECK(vkQueueSubmit(v->compute.handle, 1, &compute, VK_NULL_HANDLE));
     CHECK(vkQueueSubmit(v->encode.handle, 1, &video, v->fence));
-    CHECK(vkWaitForFences(v->dev, 1, &v->fence, true, 5000000000ull));
+    v->pending = true;
+    v->refining = refine;
+    return true;
+}
+
+int ncu_video_ready(struct video *v, uint64_t timeout_ns) {
+    VkResult r = vkWaitForFences(v->dev, 1, &v->fence, true, timeout_ns);
+    return r == VK_SUCCESS ? 1 : r == VK_TIMEOUT ? 0 : -1;
+}
+
+bool ncu_video_collect(struct video *v, const uint8_t **header, size_t *header_len, const uint8_t **bytes,
+                       size_t *len, uint64_t *conversion_ns, uint64_t *encode_ns) {
+    REQUIRE(v->pending && vkGetFenceStatus(v->dev, v->fence) == VK_SUCCESS);
+    *conversion_ns = v->refining ? 0 : elapsed_ns(v, &v->compute);
+    *encode_ns = elapsed_ns(v, &v->encode);
+    v->pending = false;
     uint32_t result[2] = {0};
     CHECK(vkGetQueryPoolResults(v->dev, v->query, 0, 1, sizeof(result), result, sizeof(result),
                                 VK_QUERY_RESULT_WITH_STATUS_BIT_KHR));
@@ -592,7 +682,10 @@ void ncu_video_free(struct video *v) {
         vkDestroyCommandPool(d, v->compute.pool, NULL);
         vkDestroyCommandPool(d, v->encode.pool, NULL);
         vkDestroyFence(d, v->fence, NULL);
-        vkDestroySemaphore(d, v->ready, NULL);
+        for (size_t i = 0; i < COUNT(v->sources); i++)
+            vkDestroySemaphore(d, v->sources[i].ready, NULL);
+        vkDestroyQueryPool(d, v->compute.timestamps, NULL);
+        vkDestroyQueryPool(d, v->encode.timestamps, NULL);
         vkDestroyPipeline(d, v->pipeline, NULL);
         vkDestroyPipelineLayout(d, v->pipeline_layout, NULL);
         vkDestroyDescriptorPool(d, v->pool, NULL);
@@ -606,12 +699,13 @@ void ncu_video_free(struct video *v) {
             vkFreeMemory(d, v->memory[i], NULL);
         if (v->mapped)
             vkUnmapMemory(d, v->output.memory);
-        struct buffer *buffers[] = {&v->input, &v->yuv, &v->output};
+        struct buffer *buffers[] = {&v->sources[0].input, &v->sources[0].yuv, &v->sources[1].input,
+                                    &v->sources[1].yuv, &v->output};
         for (size_t i = 0; i < COUNT(buffers); i++) {
             vkDestroyBuffer(d, buffers[i]->handle, NULL);
             vkFreeMemory(d, buffers[i]->memory, NULL);
         }
-        struct image *images[] = {&v->src, &v->dpb};
+        struct image *images[] = {&v->sources[0].image, &v->sources[1].image, &v->dpb};
         for (size_t i = 0; i < COUNT(images); i++) {
             vkDestroyImageView(d, images[i]->view, NULL);
             vkDestroyImage(d, images[i]->handle, NULL);
@@ -624,9 +718,9 @@ void ncu_video_free(struct video *v) {
     free(v);
 }
 
-struct video *ncu_video_new(uint32_t major, uint32_t minor, int fd, uint32_t width, uint32_t height,
+struct video *ncu_video_new(uint32_t major, uint32_t minor, const int fds[2], uint32_t width, uint32_t height,
                             uint32_t stride, bool rgba, bool inverted, bool av1, const uint32_t *shader,
-                            size_t len) {
+                            size_t len, bool timing) {
     struct video *v = calloc(1, sizeof(*v));
     if (!v)
         return NULL;
@@ -647,12 +741,10 @@ struct video *ncu_video_new(uint32_t major, uint32_t minor, int fd, uint32_t wid
                                 .chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR};
     v->profiles = (VkVideoProfileListInfoKHR){T(VIDEO_PROFILE_LIST_INFO_KHR), .profileCount = 1,
                                               .pProfiles = &v->profile};
-    if (open_device(v, major, minor) && session(v) &&
-        buffer(v, &v->input, (VkDeviceSize)stride * height, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, fd) &&
-        buffer(v, &v->yuv, (VkDeviceSize)v->geo.pitch * v->geo.rows * 3 / 2,
-               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, -1) &&
+    if (open_device(v, major, minor, timing) && session(v) &&
         buffer(v, &v->output, OUTPUT_SIZE, VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, -1) &&
-        image(v, &v->src, false) && image(v, &v->dpb, true) && pipeline(v, shader, len) && convert(v))
+        image(v, &v->dpb, true) && pipeline(v, shader, len) &&
+        source_init(v, &v->sources[0], fds[0]) && source_init(v, &v->sources[1], fds[1]))
         return v;
     ncu_video_free(v);
     return NULL;

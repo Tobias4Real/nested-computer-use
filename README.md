@@ -207,15 +207,35 @@ compositor, streaming and encoder lifetime. The native backend in
 `rust/ncu-viewer/src/web/vulkan/` calls the Vulkan API directly. A compute
 shader converts the shared buffer to limited-range BT.709 NV12, padding
 edges on the GPU. A GPU copy fills the encoder image. Only compressed
-packets are read back for HTTP. The encoder uses constant quantization,
-one reference frame and no frame reordering. To regenerate the embedded
+packets are read back for HTTP. The encoder uses one reference frame and
+no frame reordering. After about 300 ms without damage, it reuses the GPU
+image for one sharper keyframe (AV1 QIndex 90 to 30 or H.264 QP 23 to 10,
+subject to device limits). This costs a brief bandwidth spike, then encoding
+stops until the desktop changes. To regenerate the embedded
 shader after editing it, run `glslc -O nv12.comp -o nv12.spv` in that directory.
 
 FFmpeg backends use shared-memory capture. VA-API needs `av1_vaapi` or
 `h264_vaapi`, and CPU encoding needs `libaom-av1` or `libx264`. FFmpeg H.264
 also requires `-stats_mux_pre` and `-stats_mux_pre_fmt` for frame boundaries.
 
-All backends capture on damage at up to 30 FPS with one outstanding frame.
+All backends use damage-based capture on a 30 FPS schedule. After idle or
+a long stall, the schedule restarts without trying to catch up on missed
+frames. Vulkan alternates between two capture buffers and two NV12 images.
+If an encode runs past the next capture deadline, capture and conversion
+can start on the other slot. Only one frame can be prepared ahead. The
+encoder, reference pictures and compressed output stay ordered. FFmpeg
+continues to process one frame at a time.
+
+For per-frame Vulkan timings, run `NCU_WEB_TIMING=1 ./ncu web --vulkan`.
+After negotiation, stderr shows the compositor timestamp, capture and
+DMA-BUF waits, submission through packet assembly, and socket write time.
+`age_us` measures output commit through socket write, excluding playback.
+`late_us` reports how far the write ran past the next capture deadline.
+`capture_ahead` and `conversion_ahead` indicate whether the previous frame
+was still pending when each stage started. GPU conversion (including the
+copy) and encoding durations are in nanoseconds, or zero when timestamps
+are unavailable. Idle refreshes are excluded.
+
 Bandwidth does not adapt to network conditions. The web viewer exposes no
 input, clipboard, audio or session management API for changing session state.
 
@@ -223,7 +243,8 @@ Run `/usr/bin/python3 tests/web_manager.py` for software integration tests.
 Append `--vulkan` or `--vaapi` to test hardware, and optionally `--codec av1`
 or `--codec h264` to test a single codec. Tests use a disposable broker and
 FFmpeg as an independent decoder. The Vulkan test blocks FFmpeg in the server
-and checks decoded colors across a keyframe boundary.
+and checks decoded colors across a keyframe boundary and after resize,
+plus idle refinement and resumed playback.
 
 ### Session lifecycle and routing
 
