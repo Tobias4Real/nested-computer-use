@@ -8,8 +8,8 @@ removed. Python orchestration/AT-SPI and the separate C agent helper remain.
 ## Build and dependency decisions
 
 Use `scripts/build.sh` / `scripts/build-client.sh` and locked Cargo resolution.
-The direct crates remain `gtk4 0.9.7`, `libadwaita 0.7.2`, and `serde_json
-1.0.145`. There are no added crates. GTK re-exports GLib/GIO. Rust 1.85 is pinned;
+The direct crates are `gtk4 0.9.7`, `libadwaita 0.7.2`, `serde_json 1.0.145`
+and `libc 0.2`. GTK re-exports GLib/GIO. Rust 1.85 is pinned and
 GTK 4.14 and libadwaita 1.4 remain the native floors.
 
 `protocols.py` generates low-level Rust requests, listeners and owned event

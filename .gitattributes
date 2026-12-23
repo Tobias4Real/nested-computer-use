@@ -1,0 +1,5 @@
+# A context line in a unified diff starts with one space, even before a tab.
+patches/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+protocols/*.xml text eol=lf
+*.spv binary
+*.png binary

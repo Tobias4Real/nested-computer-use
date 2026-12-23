@@ -1,3 +1,31 @@
+# Fedora 45 publication checks — 2026-12-23
+
+The local graphics run used GTK 4.24.2, libadwaita 1.10.0, Rust 1.85.0,
+Python 3.15.2, Blender 5.3.0 and an AMD Radeon RX 9070 XT with Mesa 26.2.8.
+These results describe one system. The older entries below record earlier
+versions of the project and may describe different behavior. See the
+[operating guide](docs/guide.md) for current usage.
+
+- A fresh Fedora 45 container ran the CI commands with the build-only
+  dependencies, including libinput 1.33.1 and Fedora Rust 1.100.1. The
+  patched compositor built with warnings treated as errors in wlroots.
+  All 32 Python and 14 display-independent Rust tests passed.
+- A clean source build fetched the pinned compositor dependencies. The
+  [Blender quick start](README.md#try-blender-without-an-agent) opened the
+  native viewer on a disposable headless host. F12 transferred control in
+  both directions.
+- `./scripts/validate.sh` passed formatting, Clippy, 32 Python tests, 14 Rust
+  unit tests and the two display-dependent Rust tests. Integration coverage
+  included broker recovery, stale input, clipboard, DMA-BUF and shared
+  memory, AT-SPI, Blender, Helium, Foot and software web streaming.
+- One repeat timed out in `tests/background_sessions.py` while waiting for
+  the first frame after a helper crash. The broker still reported the session
+  as viewable. The same check passed on the preceding run and again on retry
+  without changing the test or increasing its timeout. The cause is unresolved.
+- `/usr/bin/python3 tests/web_manager.py --vulkan --fps 60` passed AV1 and
+  H.264 playback checks, resize, ownership and session switching. The
+  configured 60 FPS target is not a measured throughput guarantee.
+
 # Batched pointer-event ordering fix — 2026-11-10
 
 Host relative-motion callbacks and delayed GTK button delivery previously let

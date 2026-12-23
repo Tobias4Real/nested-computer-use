@@ -20,6 +20,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-The labwc patch is GPL-2.0-only, following labwc. Vendored protocol XML files
-and baseline public adapter references carry their own copyright and license
-notices and are excluded from this grant where their original terms apply.
+The two labwc patches in patches/ are GPL-2.0-only, following labwc.
+See LICENSES/GPL-2.0-only.txt. The embedded NCU control XML is also
+available separately under the MIT license as marked in protocols/.
+
+The wlroots patches include code under the upstream MIT license. See
+LICENSES/wlroots-MIT.txt. The build downloads and statically links
+libsfdo under the terms in LICENSES/libsfdo-BSD-2-Clause.txt.
+
+Upstream protocol XML files retain their individual notices. The public
+adapter reference in baseline/ is covered by baseline/public-adapter-LICENSE.

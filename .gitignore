@@ -12,3 +12,7 @@ venv/
 /config/codex.local.toml
 
 /rust/target/
+
+# Local captures may contain window titles, screenshots and tool responses.
+/baseline/installed/
+/imgui.ini

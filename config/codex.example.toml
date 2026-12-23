@@ -1,6 +1,7 @@
-# Generate a concrete copy using scripts/codex-config.py /tmp/ncu-.../session.json
+# Generate this with the correct absolute path using ./scripts/codex-config.py.
+# To bind to one standalone desktop, pass its session.json to the script.
 [mcp_servers.nested_computer_use]
-command = "/code/misc/nested-computer-use/ncu"
-args = ["mcp", "--session", "/tmp/ncu-YOUR-SESSION/session.json"]
+command = "/absolute/path/to/nested-computer-use/ncu"
+args = ["mcp"]
 startup_timeout_sec = 10
 tool_timeout_sec = 150
