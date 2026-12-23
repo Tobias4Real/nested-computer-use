@@ -1,9 +1,24 @@
 // One reference, no reordering. Quantizers are on different scales (0..255
 // for AV1 and 0..51 for AVC). Reset every two seconds of active capture.
-enum { AV_Q = 90, H_Q = 23, AV_IDLE_Q = 30, H_IDLE_Q = 10, GOP = 60 };
+enum { AV_Q = 90, H_Q = 23, AV_IDLE_Q = 30, H_IDLE_Q = 10 };
 
 static bool hd(const struct video *v) {
     return v->coded.width <= 1920 && v->coded.height <= 1088;
+}
+
+static StdVideoAV1Level av1_level(const struct video *v) {
+    if (!hd(v))
+        return STD_VIDEO_AV1_LEVEL_5_1;
+    return v->fps > 30 ? STD_VIDEO_AV1_LEVEL_4_1 : STD_VIDEO_AV1_LEVEL_4_0;
+}
+
+static StdVideoH264LevelIdc h264_level(const struct video *v) {
+    if (hd(v))
+        return v->fps > 30 ? STD_VIDEO_H264_LEVEL_IDC_4_2 : STD_VIDEO_H264_LEVEL_IDC_4_0;
+    uint32_t mbs = (v->coded.width / 16) * (v->coded.height / 16);
+    if (mbs * v->fps > 2073600)
+        return STD_VIDEO_H264_LEVEL_IDC_6_0;
+    return mbs * v->fps > 983040 ? STD_VIDEO_H264_LEVEL_IDC_5_2 : STD_VIDEO_H264_LEVEL_IDC_5_1;
 }
 
 static bool parameters(struct video *v) {
@@ -26,8 +41,7 @@ static bool parameters(struct video *v) {
                                      .seq_force_screen_content_tools =
                                          STD_VIDEO_AV1_SELECT_SCREEN_CONTENT_TOOLS,
                                      .pColorConfig = &color};
-    StdVideoEncodeAV1OperatingPointInfo op = {.seq_level_idx =
-                                                  hd(v) ? STD_VIDEO_AV1_LEVEL_4_0 : STD_VIDEO_AV1_LEVEL_5_1};
+    StdVideoEncodeAV1OperatingPointInfo op = {.seq_level_idx = av1_level(v)};
     VkVideoEncodeAV1SessionParametersCreateInfoKHR av = {
         T(VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR), .pStdSequenceHeader = &seq,
         .stdOperatingPointCount = 1, .pStdOperatingPoints = &op};
@@ -50,11 +64,10 @@ static bool parameters(struct video *v) {
                                                       .frame_cropping_flag = right || bottom,
                                                       .vui_parameters_present_flag = 1},
                                             .profile_idc = STD_VIDEO_H264_PROFILE_IDC_BASELINE,
-                                            .level_idc = hd(v) ? STD_VIDEO_H264_LEVEL_IDC_4_0
-                                                               : STD_VIDEO_H264_LEVEL_IDC_5_1,
+                                            .level_idc = h264_level(v),
                                             .chroma_format_idc = STD_VIDEO_H264_CHROMA_FORMAT_IDC_420,
                                             .pic_order_cnt_type = STD_VIDEO_H264_POC_TYPE_2,
-                                            .log2_max_frame_num_minus4 = 2,
+                                            .log2_max_frame_num_minus4 = v->gop > 64 ? 3 : 2,
                                             .max_num_ref_frames = 1,
                                             .pic_width_in_mbs_minus1 = w / 16 - 1,
                                             .pic_height_in_map_units_minus1 = h / 16 - 1,
@@ -77,7 +90,7 @@ static bool parameters(struct video *v) {
 
 static void record_av1(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoReferenceSlotInfoKHR slots[2],
                         uint32_t q) {
-    uint32_t n = v->frame % GOP, cur = n % 2, prev = cur ^ 1;
+    uint32_t n = v->frame % v->gop, cur = n % 2, prev = cur ^ 1;
     // Describe the single tile explicitly. Some drivers do not advertise
     // support for uniform_tile_spacing_flag even with one tile.
     uint16_t cols[] = {0, (v->coded.width + 3) / 4}, rows[] = {0, (v->coded.height + 3) / 4};
@@ -134,7 +147,7 @@ static void record_av1(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoRef
 
 static void record_h264(struct video *v, VkVideoEncodeInfoKHR *encode, VkVideoReferenceSlotInfoKHR slots[2],
                         uint32_t q) {
-    uint32_t n = v->frame % GOP, cur = n % 2;
+    uint32_t n = v->frame % v->gop, cur = n % 2;
     StdVideoEncodeH264ReferenceListsInfo list = {0};
     memset(list.RefPicList0, STD_VIDEO_H264_NO_REFERENCE_PICTURE, sizeof(list.RefPicList0));
     memset(list.RefPicList1, STD_VIDEO_H264_NO_REFERENCE_PICTURE, sizeof(list.RefPicList1));

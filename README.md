@@ -21,8 +21,12 @@ cd /code/misc/nested-computer-use
 
 The compositor builds into `build/labwc/labwc`; the persistent client is
 `build/ncu-wayland`. No system compositor is replaced. The patches are
-[`patches/labwc-0.9.6-ncu.patch`](patches/labwc-0.9.6-ncu.patch) and
-[`patches/labwc-0.9.6-bundled-deps.patch`](patches/labwc-0.9.6-bundled-deps.patch).
+[`patches/labwc-0.9.6-ncu.patch`](patches/labwc-0.9.6-ncu.patch),
+[`patches/labwc-0.9.6-bundled-deps.patch`](patches/labwc-0.9.6-bundled-deps.patch)
+and [`patches/wlroots-0.19.3-headless-timing.patch`](patches/wlroots-0.19.3-headless-timing.patch).
+The headless backend schedules refreshes against a monotonic clock so
+rounding a 60 Hz interval to whole milliseconds does not accumulate drift.
+Start fresh sessions after rebuilding the compositor to pick up this change.
 For another distribution, install equivalent development packages from the
 Fedora script before building. Python uses the
 system interpreter so PyGObject and pyatspi are available without pip.
@@ -166,6 +170,7 @@ MCP clients. It works without a host Wayland display.
 ```bash
 ./ncu web                             # 127.0.0.1:8080, prefer AV1 with H.264 fallback
 ./ncu web --listen 127.0.0.1:0        # Choose a free loopback port
+./ncu web --fps 60                    # Target 60 FPS during motion
 ./ncu web --codec av1                 # Require hardware AV1
 ./ncu web --codec h264                # Require hardware H.264
 ./ncu web --vulkan                    # Require direct Vulkan Video, no FFmpeg
@@ -196,9 +201,14 @@ in AV1, H.264 order on Vulkan Video first. If neither produces a first frame
 or DMA-BUF capture is unavailable, NCU tries the same codecs with FFmpeg
 and VA-API. Select `--codec av1` or `--codec h264` to restrict the codec.
 The backend options above are mutually exclusive and can be combined with
-either codec. CPU encoding always requires `--software`. The footer shows the
-negotiated codec and backend. Both stay fixed across resizes. Retry a failed
-stream to renegotiate.
+either codec. CPU encoding always requires `--software`. Session Information
+shows the negotiated codec, backend and frame rate target. These stay fixed
+across resizes. Retry a failed stream to renegotiate.
+
+`--fps` accepts an integer from 1 to 60 and defaults to 30. All backends
+capture on damage. The actual frame rate depends on desktop activity,
+compositor refresh, encoder and browser performance, and available bandwidth.
+Regular keyframes are spaced two seconds apart at the target rate.
 
 The direct path needs a Vulkan 1.3 device on the session's render node with
 the selected Vulkan Video encode extension, NV12 support and linear RGB
@@ -206,33 +216,41 @@ DMA-BUF sharing. Rust manages Wayland capture, synchronization with the
 compositor, streaming and encoder lifetime. The native backend in
 `rust/ncu-viewer/src/web/vulkan/` calls the Vulkan API directly. A compute
 shader converts the shared buffer to limited-range BT.709 NV12, padding
-edges on the GPU. A GPU copy fills the encoder image. Only compressed
-packets are read back for HTTP. The encoder uses one reference frame and
-no frame reordering. After about 300 ms without damage, it reuses the GPU
+edges on the GPU. When supported, it writes luma and chroma directly into
+the two planes of the encoder image. Otherwise Vulkan copies the converted
+pixels from an intermediate GPU buffer. Set `NCU_WEB_BUFFER_COPY=1` to
+force this compatibility path. Only compressed packets are read back for HTTP.
+The encoder uses one reference frame and no frame reordering. After about 300 ms without damage, it reuses the GPU
 image for one sharper keyframe (AV1 QIndex 90 to 30 or H.264 QP 23 to 10,
 subject to device limits). This costs a brief bandwidth spike, then encoding
-stops until the desktop changes. To regenerate the embedded
-shader after editing it, run `glslc -O nv12.comp -o nv12.spv` in that directory.
+stops until the desktop changes. At low frame rates the refresh can wait
+for the next capture request. To regenerate both embedded shaders after
+editing `nv12.comp`, run these commands in the Vulkan source directory.
+
+```bash
+glslc -O nv12.comp -o nv12.spv
+glslc -O -DDIRECT nv12.comp -o nv12-direct.spv
+```
 
 FFmpeg backends use shared-memory capture. VA-API needs `av1_vaapi` or
 `h264_vaapi`, and CPU encoding needs `libaom-av1` or `libx264`. FFmpeg H.264
 also requires `-stats_mux_pre` and `-stats_mux_pre_fmt` for frame boundaries.
 
-All backends use damage-based capture on a 30 FPS schedule. After idle or
-a long stall, the schedule restarts without trying to catch up on missed
-frames. Vulkan alternates between two capture buffers and two NV12 images.
+After idle or a long stall, the schedule restarts without trying to catch
+up on missed frames. Vulkan alternates between two capture buffers and two NV12 images.
 If an encode runs past the next capture deadline, capture and conversion
 can start on the other slot. Only one frame can be prepared ahead. The
 encoder, reference pictures and compressed output stay ordered. FFmpeg
 continues to process one frame at a time.
 
 For per-frame Vulkan timings, run `NCU_WEB_TIMING=1 ./ncu web --vulkan`.
+The server logs `conversion=planes` or `conversion=buffer` during setup.
 After negotiation, stderr shows the compositor timestamp, capture and
 DMA-BUF waits, submission through packet assembly, and socket write time.
 `age_us` measures output commit through socket write, excluding playback.
 `late_us` reports how far the write ran past the next capture deadline.
 `capture_ahead` and `conversion_ahead` indicate whether the previous frame
-was still pending when each stage started. GPU conversion (including the
+was still pending when each stage started. GPU conversion (including any
 copy) and encoding durations are in nanoseconds, or zero when timestamps
 are unavailable. Idle refreshes are excluded.
 
@@ -241,7 +259,8 @@ input, clipboard, audio or session management API for changing session state.
 
 Run `/usr/bin/python3 tests/web_manager.py` for software integration tests.
 Append `--vulkan` or `--vaapi` to test hardware, and optionally `--codec av1`
-or `--codec h264` to test a single codec. Tests use a disposable broker and
+or `--codec h264` to test a single codec. Pass `--fps 60` to check the longer
+keyframe interval and codec levels. Tests use a disposable broker and
 FFmpeg as an independent decoder. The Vulkan test blocks FFmpeg in the server
 and checks decoded colors across a keyframe boundary and after resize,
 plus idle refinement and resumed playback.

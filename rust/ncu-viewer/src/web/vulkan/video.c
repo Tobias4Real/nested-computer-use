@@ -38,7 +38,7 @@
 
 struct image {
     VkImage handle;
-    VkImageView view;
+    VkImageView view, planes[2];
     VkDeviceMemory memory;
 };
 struct buffer {
@@ -73,7 +73,7 @@ struct video {
     struct source sources[2], *prepared, *active;
     VkCommandBuffer encode_cmd;
     VkFence fence;
-    bool pending, refining;
+    bool pending, refining, direct;
     float timestamp_period;
     VkQueryPool query;
     VkDescriptorSetLayout layout;
@@ -92,7 +92,7 @@ struct video {
     struct geometry geo;
     VkExtent2D coded;
     bool is_av1;
-    uint32_t frame, idle_q;
+    uint32_t frame, idle_q, fps, gop;
     uint8_t header[4096];
     size_t header_size;
     void *mapped;
@@ -170,8 +170,12 @@ static bool open_device(struct video *v, uint32_t major, uint32_t minor, bool ti
     VkExternalMemoryFeatureFlags flags = props.externalMemoryProperties.externalMemoryFeatures;
     REQUIRE((flags & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) &&
             !(flags & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT));
+    VkPhysicalDeviceFeatures enabled = {
+        .shaderStorageImageExtendedFormats = features.features.shaderStorageImageExtendedFormats};
+    v->direct = enabled.shaderStorageImageExtendedFormats;
     VkDeviceCreateInfo device = {T(DEVICE_CREATE_INFO),
                                  .pNext = &sync,
+                                 .pEnabledFeatures = &enabled,
                                  .queueCreateInfoCount = v->compute.family == v->encode.family ? 1 : 2,
                                  .pQueueCreateInfos = queues,
                                  .enabledExtensionCount = COUNT(extensions),
@@ -254,7 +258,18 @@ static bool buffer(struct video *v, struct buffer *b, VkDeviceSize size, VkBuffe
     return true;
 }
 
+static void destroy_image(struct video *v, struct image *im) {
+    for (size_t i = 0; i < COUNT(im->planes); i++)
+        vkDestroyImageView(v->dev, im->planes[i], NULL);
+    vkDestroyImageView(v->dev, im->view, NULL);
+    vkDestroyImage(v->dev, im->handle, NULL);
+    vkFreeMemory(v->dev, im->memory, NULL);
+    *im = (struct image){0};
+}
+
 static bool image(struct video *v, struct image *im, bool dpb) {
+    bool direct = !dpb && v->direct;
+    VkFormat planes[] = {VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM};
     uint32_t families[] = {v->compute.family, v->encode.family};
     VkImageCreateInfo ci = {T(IMAGE_CREATE_INFO),
                             .pNext = &v->profiles,
@@ -267,6 +282,26 @@ static bool image(struct video *v, struct image *im, bool dpb) {
                             .usage = dpb ? VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR
                                          : VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
                                                VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    if (direct) {
+        // NV12 itself need not support storage. Each plane is written through
+        // a compatible view whose usage is restricted to storage.
+        ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        ci.usage = VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | VK_IMAGE_USAGE_STORAGE_BIT;
+        for (size_t i = 0; i < COUNT(planes); i++) {
+            VkFormatProperties props;
+            vkGetPhysicalDeviceFormatProperties(v->gpu, planes[i], &props);
+            if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+                return false;
+        }
+        VkPhysicalDeviceImageFormatInfo2 info = {T(PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2),
+            .pNext = ci.pNext, .type = ci.imageType, .format = ci.format, .tiling = ci.tiling,
+            .usage = ci.usage, .flags = ci.flags};
+        VkImageFormatProperties2 props = {T(IMAGE_FORMAT_PROPERTIES_2)};
+        if (vkGetPhysicalDeviceImageFormatProperties2(v->gpu, &info, &props) != VK_SUCCESS ||
+            ci.extent.width > props.imageFormatProperties.maxExtent.width ||
+            ci.extent.height > props.imageFormatProperties.maxExtent.height)
+            return false;
+    }
     if (!dpb && families[0] != families[1]) {
         ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
         ci.queueFamilyIndexCount = 2;
@@ -286,11 +321,14 @@ static bool image(struct video *v, struct image *im, bool dpb) {
     bool supported = false;
     for (uint32_t i = 0; i < count; i++) {
         if (choices[i].format == NV12 && choices[i].imageType == ci.imageType &&
-            choices[i].imageTiling == ci.tiling) {
+            choices[i].imageTiling == ci.tiling && (choices[i].imageCreateFlags & ci.flags) == ci.flags &&
+            (choices[i].imageUsageFlags & ci.usage) == ci.usage) {
             supported = true;
             break;
         }
     }
+    if (direct && !supported)
+        return false;
     REQUIRE(supported);
     CHECK(vkCreateImage(v->dev, &ci, NULL, &im->handle));
     VkMemoryRequirements req;
@@ -301,7 +339,19 @@ static bool image(struct video *v, struct image *im, bool dpb) {
     VkImageViewCreateInfo view = {T(IMAGE_VIEW_CREATE_INFO), .image = im->handle, .format = NV12,
                                   .viewType = dpb ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
                                   .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, ci.arrayLayers}};
+    VkImageViewUsageCreateInfo usage = {T(IMAGE_VIEW_USAGE_CREATE_INFO),
+                                        .usage = VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR};
+    if (direct)
+        view.pNext = &usage;
     CHECK(vkCreateImageView(v->dev, &view, NULL, &im->view));
+    if (direct) {
+        usage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        for (size_t i = 0; i < COUNT(planes); i++) {
+            view.format = planes[i];
+            view.subresourceRange.aspectMask = i ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_PLANE_0_BIT;
+            CHECK(vkCreateImageView(v->dev, &view, NULL, &im->planes[i]));
+        }
+    }
     return true;
 }
 
@@ -333,7 +383,7 @@ static bool session(struct video *v) {
         // One 64x64-superblock tile, up to AV1 level 5.1.
         REQUIRE(v->coded.width <= 4096 && v->coded.height <= 4352 &&
                 v->coded.width * v->coded.height <= 8912896);
-        REQUIRE(a.maxLevel >= (hd(v) ? STD_VIDEO_AV1_LEVEL_4_0 : STD_VIDEO_AV1_LEVEL_5_1));
+        REQUIRE(a.maxLevel >= av1_level(v));
     } else {
         REQUIRE(h.maxPPictureL0ReferenceCount && !h.requiresGopRemainingFrames && h.minQp <= H_Q &&
                 h.maxQp >= H_Q);
@@ -341,7 +391,7 @@ static bool session(struct video *v) {
         v->coded = (VkExtent2D){align_up(g->width, 16), align_up(g->height, 16)};
         REQUIRE(v->coded.width * v->coded.height <= 36864 * 256 && v->coded.width <= 8192 &&
                 v->coded.height <= 8192);
-        REQUIRE(h.maxLevelIdc >= (hd(v) ? STD_VIDEO_H264_LEVEL_IDC_4_0 : STD_VIDEO_H264_LEVEL_IDC_5_1));
+        REQUIRE(h.maxLevelIdc >= h264_level(v));
     }
     REQUIRE(v->coded.width >= caps.minCodedExtent.width && v->coded.height >= caps.minCodedExtent.height &&
             v->coded.width <= caps.maxCodedExtent.width && v->coded.height <= caps.maxCodedExtent.height);
@@ -395,18 +445,22 @@ static bool session(struct video *v) {
 }
 
 static bool pipeline(struct video *v, const uint32_t *code, size_t len) {
-    VkDescriptorSetLayoutBinding bindings[2];
-    for (uint32_t i = 0; i < 2; i++)
-        bindings[i] = (VkDescriptorSetLayoutBinding){.binding = i,
-                                                     .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    uint32_t count = v->direct ? 3 : 2;
+    VkDescriptorSetLayoutBinding bindings[3];
+    for (uint32_t i = 0; i < count; i++) {
+        VkDescriptorType type = i && v->direct ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i] = (VkDescriptorSetLayoutBinding){.binding = i, .descriptorType = type,
                                                      .descriptorCount = 1,
                                                      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
-    VkDescriptorSetLayoutCreateInfo layout = {T(DESCRIPTOR_SET_LAYOUT_CREATE_INFO), .bindingCount = 2,
+    }
+    VkDescriptorSetLayoutCreateInfo layout = {T(DESCRIPTOR_SET_LAYOUT_CREATE_INFO), .bindingCount = count,
                                               .pBindings = bindings};
     CHECK(vkCreateDescriptorSetLayout(v->dev, &layout, NULL, &v->layout));
-    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
-    VkDescriptorPoolCreateInfo pool = {T(DESCRIPTOR_POOL_CREATE_INFO), .maxSets = 2, .poolSizeCount = 1,
-                                       .pPoolSizes = &size};
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, v->direct ? 2 : 4},
+                                    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4}};
+    VkDescriptorPoolCreateInfo pool = {T(DESCRIPTOR_POOL_CREATE_INFO), .maxSets = 2,
+                                       .poolSizeCount = v->direct ? 2 : 1, .pPoolSizes = sizes};
     CHECK(vkCreateDescriptorPool(v->dev, &pool, NULL, &v->pool));
     VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(v->geo)};
     VkPipelineLayoutCreateInfo pl = {T(PIPELINE_LAYOUT_CREATE_INFO), .setLayoutCount = 1,
@@ -446,6 +500,7 @@ static void ownership(struct video *v, struct source *src, bool acquire) {
 
 static void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to) {
     bool copy = to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bool storage = to == VK_IMAGE_LAYOUT_GENERAL;
     bool dpb = to == VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR;
     VkImageMemoryBarrier2 b = {
         T(IMAGE_MEMORY_BARRIER_2),
@@ -459,10 +514,13 @@ static void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, V
             from == VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR ? VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR : 0,
         .srcAccessMask =
             from == VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR ? VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR : 0,
-        .dstStageMask = copy ? VK_PIPELINE_STAGE_2_TRANSFER_BIT : VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR,
-        .dstAccessMask = copy ? VK_ACCESS_2_TRANSFER_WRITE_BIT
-                              : VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR |
-                                    (dpb ? VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR : 0)};
+        .dstStageMask = storage ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                        : copy  ? VK_PIPELINE_STAGE_2_TRANSFER_BIT
+                                : VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR,
+        .dstAccessMask = storage ? VK_ACCESS_2_SHADER_WRITE_BIT
+                         : copy  ? VK_ACCESS_2_TRANSFER_WRITE_BIT
+                                 : VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR |
+                                       (dpb ? VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR : 0)};
     VkDependencyInfo dep = {T(DEPENDENCY_INFO), .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
     vkCmdPipelineBarrier2(cmd, &dep);
 }
@@ -490,12 +548,20 @@ static uint64_t elapsed_ns(struct video *v, struct queue *q) {
     return ((ticks[1] - ticks[0]) & mask) * (double)v->timestamp_period;
 }
 
+static bool source_images(struct video *v) {
+    for (size_t i = 0; i < COUNT(v->sources); i++) {
+        if (!image(v, &v->sources[i].image, false))
+            return false;
+    }
+    return true;
+}
+
 static bool source_init(struct video *v, struct source *src, int fd) {
     if (!buffer(v, &src->input, (VkDeviceSize)v->geo.stride * 4 * v->geo.height,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, fd) ||
-        !buffer(v, &src->yuv, (VkDeviceSize)v->geo.pitch * v->geo.rows * 3 / 2,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, -1) ||
-        !image(v, &src->image, false))
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, fd))
+        return false;
+    if (!v->direct && !buffer(v, &src->yuv, (VkDeviceSize)v->geo.pitch * v->geo.rows * 3 / 2,
+                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, -1))
         return false;
     VkSemaphoreCreateInfo sem = {T(SEMAPHORE_CREATE_INFO)};
     CHECK(vkCreateSemaphore(v->dev, &sem, NULL, &src->ready));
@@ -507,40 +573,52 @@ static bool source_init(struct video *v, struct source *src, int fd) {
     CHECK(vkAllocateDescriptorSets(v->dev, &alloc, &src->set));
     VkDescriptorBufferInfo buffers[] = {{src->input.handle, 0, VK_WHOLE_SIZE},
                                         {src->yuv.handle, 0, VK_WHOLE_SIZE}};
-    VkWriteDescriptorSet writes[2];
-    for (uint32_t i = 0; i < 2; i++)
-        writes[i] = (VkWriteDescriptorSet){T(WRITE_DESCRIPTOR_SET),
-                                           .dstSet = src->set,
-                                           .dstBinding = i,
-                                           .descriptorCount = 1,
-                                           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                           .pBufferInfo = &buffers[i]};
-    vkUpdateDescriptorSets(v->dev, 2, writes, 0, NULL);
+    VkDescriptorImageInfo planes[2];
+    VkWriteDescriptorSet writes[3];
+    uint32_t count = v->direct ? 3 : 2;
+    for (uint32_t i = 0; i < count; i++) {
+        writes[i] = (VkWriteDescriptorSet){T(WRITE_DESCRIPTOR_SET), .dstSet = src->set,
+                                           .dstBinding = i, .descriptorCount = 1};
+        if (v->direct && i) {
+            planes[i - 1] = (VkDescriptorImageInfo){.imageView = src->image.planes[i - 1],
+                                                  .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[i].pImageInfo = &planes[i - 1];
+        } else {
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &buffers[i];
+        }
+    }
+    vkUpdateDescriptorSets(v->dev, count, writes, 0, NULL);
     VkCommandBuffer cmd = src->cmd;
     VkCommandBufferBeginInfo begin = {T(COMMAND_BUFFER_BEGIN_INFO)};
     CHECK(vkBeginCommandBuffer(cmd, &begin));
     timestamp(v, &v->compute, cmd, src, false);
     ownership(v, src, true);
+    if (v->direct)
+        transition(cmd, src->image.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipeline_layout, 0, 1, &src->set, 0, NULL);
     vkCmdPushConstants(cmd, v->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(v->geo), &v->geo);
     uint32_t w = v->geo.pitch, h = v->geo.rows;
     vkCmdDispatch(cmd, (w + 31) / 32, (h + 15) / 16, 1);
     ownership(v, src, false);
-    VkMemoryBarrier2 b = {T(MEMORY_BARRIER_2), .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                          .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
-                          .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                          .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
-    VkDependencyInfo dep = {T(DEPENDENCY_INFO), .memoryBarrierCount = 1, .pMemoryBarriers = &b};
-    vkCmdPipelineBarrier2(cmd, &dep);
-    transition(cmd, src->image.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkBufferImageCopy planes[] = {
-        {.imageSubresource = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}},
-        {.bufferOffset = w * h,
-         .imageSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1},
-         .imageExtent = {w / 2, h / 2, 1}}};
-    vkCmdCopyBufferToImage(cmd, src->yuv.handle, src->image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2,
-                           planes);
+    if (!v->direct) {
+        VkMemoryBarrier2 b = {T(MEMORY_BARRIER_2), .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                              .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+                              .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                              .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
+        VkDependencyInfo dep = {T(DEPENDENCY_INFO), .memoryBarrierCount = 1, .pMemoryBarriers = &b};
+        vkCmdPipelineBarrier2(cmd, &dep);
+        transition(cmd, src->image.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy planes[] = {
+            {.imageSubresource = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}},
+            {.bufferOffset = w * h,
+             .imageSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1},
+             .imageExtent = {w / 2, h / 2, 1}}};
+        vkCmdCopyBufferToImage(cmd, src->yuv.handle, src->image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2,
+                               planes);
+    }
     timestamp(v, &v->compute, cmd, src, true);
     CHECK(vkEndCommandBuffer(cmd));
     return true;
@@ -555,12 +633,13 @@ static bool record(struct video *v, bool refine) {
     timestamp(v, &v->encode, cmd, v->active, false);
     vkCmdResetQueryPool(cmd, v->query, 0, 1);
     if (!refine)
-        transition(cmd, v->active->image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        transition(cmd, v->active->image.handle,
+                   v->direct ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR);
     transition(cmd, v->dpb.handle,
                v->frame ? VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR : VK_IMAGE_LAYOUT_UNDEFINED,
                VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR);
-    uint32_t n = v->frame % GOP, cur = n % 2, prev = cur ^ 1;
+    uint32_t n = v->frame % v->gop, cur = n % 2, prev = cur ^ 1;
     VkVideoPictureResourceInfoKHR pics[2];
     VkVideoReferenceSlotInfoKHR slots[2];
     for (int i = 0; i < 2; i++) {
@@ -630,7 +709,7 @@ bool ncu_video_submit(struct video *v, bool refine) {
     if (refine) {
         // Reuse the last source in encode layout without reading either DMA-BUF.
         REQUIRE(v->active && !v->prepared);
-        v->frame = GOP;
+        v->frame = v->gop;
     } else {
         REQUIRE(v->prepared);
         v->active = v->prepared;
@@ -668,7 +747,7 @@ bool ncu_video_collect(struct video *v, const uint8_t **header, size_t *header_l
                                 VK_QUERY_RESULT_WITH_STATUS_BIT_KHR));
     REQUIRE(result[1] == VK_QUERY_RESULT_STATUS_COMPLETE_KHR && result[0] && result[0] <= OUTPUT_SIZE);
     *header = v->header;
-    *header_len = v->frame % GOP ? 0 : v->header_size;
+    *header_len = v->frame % v->gop ? 0 : v->header_size;
     *bytes = v->mapped;
     *len = result[0];
     v->frame++;
@@ -706,11 +785,8 @@ void ncu_video_free(struct video *v) {
             vkFreeMemory(d, buffers[i]->memory, NULL);
         }
         struct image *images[] = {&v->sources[0].image, &v->sources[1].image, &v->dpb};
-        for (size_t i = 0; i < COUNT(images); i++) {
-            vkDestroyImageView(d, images[i]->view, NULL);
-            vkDestroyImage(d, images[i]->handle, NULL);
-            vkFreeMemory(d, images[i]->memory, NULL);
-        }
+        for (size_t i = 0; i < COUNT(images); i++)
+            destroy_image(v, images[i]);
         vkDestroyDevice(d, NULL);
     }
     if (v->instance)
@@ -720,13 +796,15 @@ void ncu_video_free(struct video *v) {
 
 struct video *ncu_video_new(uint32_t major, uint32_t minor, const int fds[2], uint32_t width, uint32_t height,
                             uint32_t stride, bool rgba, bool inverted, bool av1, const uint32_t *shader,
-                            size_t len, bool timing) {
+                            size_t len, bool timing, uint32_t fps, const uint32_t *direct, size_t direct_len) {
     struct video *v = calloc(1, sizeof(*v));
     if (!v)
         return NULL;
     v->geo = (struct geometry){
         .width = width, .height = height, .stride = stride / 4, .rgba = rgba, .inverted = inverted};
     v->is_av1 = av1;
+    v->fps = fps;
+    v->gop = 2 * fps;
     v->av1 = (VkVideoEncodeAV1ProfileInfoKHR){T(VIDEO_ENCODE_AV1_PROFILE_INFO_KHR),
                                               .stdProfile = STD_VIDEO_AV1_PROFILE_MAIN};
     v->h264 = (VkVideoEncodeH264ProfileInfoKHR){T(VIDEO_ENCODE_H264_PROFILE_INFO_KHR),
@@ -741,11 +819,26 @@ struct video *ncu_video_new(uint32_t major, uint32_t minor, const int fds[2], ui
                                 .chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR};
     v->profiles = (VkVideoProfileListInfoKHR){T(VIDEO_PROFILE_LIST_INFO_KHR), .profileCount = 1,
                                               .pProfiles = &v->profile};
-    if (open_device(v, major, minor, timing) && session(v) &&
-        buffer(v, &v->output, OUTPUT_SIZE, VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, -1) &&
-        image(v, &v->dpb, true) && pipeline(v, shader, len) &&
+    if (!open_device(v, major, minor, timing) || !session(v) ||
+        !buffer(v, &v->output, OUTPUT_SIZE, VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, -1) ||
+        !image(v, &v->dpb, true))
+        goto fail;
+    v->direct = v->direct && direct;
+    if (!source_images(v)) {
+        if (!v->direct)
+            goto fail;
+        for (size_t i = 0; i < COUNT(v->sources); i++)
+            destroy_image(v, &v->sources[i].image);
+        v->direct = false;
+        if (!source_images(v))
+            goto fail;
+    }
+    if (timing)
+        fprintf(stderr, "ncu web conversion=%s\n", v->direct ? "planes" : "buffer");
+    if (pipeline(v, v->direct ? direct : shader, v->direct ? direct_len : len) &&
         source_init(v, &v->sources[0], fds[0]) && source_init(v, &v->sources[1], fds[1]))
         return v;
+fail:
     ncu_video_free(v);
     return NULL;
 }

@@ -31,6 +31,9 @@ unsafe extern "C" {
         shader: *const u32,
         len: usize,
         timing: bool,
+        fps: u32,
+        direct: *const u32,
+        direct_len: usize,
     ) -> *mut c_void;
     fn ncu_video_prepare(video: *mut c_void, slot: u32) -> bool;
     fn ncu_video_submit(video: *mut c_void, refine: bool) -> bool;
@@ -82,7 +85,7 @@ impl Drop for Vulkan {
 }
 
 impl Vulkan {
-    pub fn new(frame: &Frame<'_>, codec: Codec, node: &str) -> io::Result<Self> {
+    pub fn new(frame: &Frame<'_>, codec: Codec, node: &str, fps: u32) -> io::Result<Self> {
         let fds = frame
             .dma
             .ok_or_else(|| Error::other("No linear DMA-BUF capture"))?
@@ -94,6 +97,9 @@ impl Vulkan {
         struct Shader<const N: usize>([u8; N]);
         static CODE: Shader<{ include_bytes!("nv12.spv").len() }> =
             Shader(*include_bytes!("nv12.spv"));
+        static DIRECT: Shader<{ include_bytes!("nv12-direct.spv").len() }> =
+            Shader(*include_bytes!("nv12-direct.spv"));
+        let buffer_copy = std::env::var_os("NCU_WEB_BUFFER_COPY").as_deref() == Some("1".as_ref());
         // Vulkan imports duplicates of both fds and consumes the shader during setup.
         let raw = unsafe {
             ncu_video_new(
@@ -109,6 +115,13 @@ impl Vulkan {
                 CODE.0.as_ptr().cast(),
                 CODE.0.len(),
                 timing,
+                fps,
+                if buffer_copy {
+                    ptr::null()
+                } else {
+                    DIRECT.0.as_ptr().cast()
+                },
+                DIRECT.0.len(),
             )
         };
         Ok(Self {
@@ -296,6 +309,11 @@ impl Vulkan {
         loop {
             let start = Instant::now();
             let capture_ahead = self.pending.is_some();
+            // At low rates the idle deadline may already have passed while
+            // pacing. Allow the new damage request two refreshes to respond.
+            if let Some(at) = &mut self.idle {
+                *at = (*at).max(start + Duration::from_millis(40));
+            }
             let frame = capture.next(|fd, deadline| self.wait_input(client, fd, deadline))?;
             let capture_time = start.elapsed();
             let next = pacer.advance(Instant::now());
@@ -305,7 +323,7 @@ impl Vulkan {
                 // Drain before replacing either the codec session or its imports.
                 self.deliver(client, None)?;
                 drop(self);
-                self = Self::new(&frame, codec, node)?;
+                self = Self::new(&frame, codec, node, pacer.fps)?;
             }
             // One conversion can run ahead. Collect and write its predecessor
             // before reusing the encoder, DPB and mapped output.
@@ -323,7 +341,7 @@ impl Vulkan {
             });
             self.submit(reset, false, timing)?;
             self.deliver(client, Some(next))?;
-            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            Pacer::wait_until(client, next)?;
         }
     }
 }

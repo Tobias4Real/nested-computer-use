@@ -16,14 +16,18 @@ if [[ $(git -C vendor/labwc rev-parse HEAD) != "$expected" ]]; then
     echo 'Unexpected labwc checkout; preserve it and use the pinned commit in a clean checkout.' >&2
     exit 1
 fi
-for patch in patches/labwc-0.9.6-ncu.patch patches/labwc-0.9.6-bundled-deps.patch; do
+apply_pinned_patch() {
+    local source=$1 patch=$2 patch_path
     patch_path=$(readlink -f "$patch")
-    if git -C vendor/labwc apply --check "$patch_path" 2>/dev/null; then
-        git -C vendor/labwc apply "$patch_path"
-    elif ! git -C vendor/labwc apply --reverse --check "$patch_path" 2>/dev/null; then
-        echo "labwc source does not match $patch. Refusing to overwrite local changes." >&2
+    if git -C "$source" apply --check "$patch_path" 2>/dev/null; then
+        git -C "$source" apply "$patch_path"
+    elif ! git -C "$source" apply --reverse --check "$patch_path" 2>/dev/null; then
+        echo "$source does not match $patch. Refusing to overwrite local changes." >&2
         exit 1
     fi
+}
+for patch in patches/labwc-0.9.6-ncu.patch patches/labwc-0.9.6-bundled-deps.patch; do
+    apply_pinned_patch vendor/labwc "$patch"
 done
 # Meson can retain an existing subproject checkout after its wrap pin changes.
 check_subproject_pins() {
@@ -48,5 +52,7 @@ else
     meson setup build/labwc vendor/labwc "${meson_args[@]}"
 fi
 check_subproject_pins
+# Meson has now fetched the pinned wlroots checkout, including on clean builds.
+apply_pinned_patch vendor/labwc/subprojects/wlroots patches/wlroots-0.19.3-headless-timing.patch
 ninja -C build/labwc
 ./scripts/build-client.sh

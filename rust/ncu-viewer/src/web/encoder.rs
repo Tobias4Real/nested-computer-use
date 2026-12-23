@@ -50,16 +50,23 @@ impl Encoder {
         codec: Codec,
         device: &str,
         software: bool,
+        fps: u32,
     ) -> io::Result<&'a [u8]> {
         if current.as_ref().map(|e| (e.codec, e.format)) != Some((codec, frame.format)) {
             // Release the previous hardware codec before allocating a new one.
             current.take();
-            *current = Some(Self::new(frame.format, codec, device, software)?);
+            *current = Some(Self::new(frame.format, codec, device, software, fps)?);
         }
         current.as_mut().unwrap().encode(peer, frame)
     }
 
-    fn new(format: Format, codec: Codec, device: &str, software: bool) -> io::Result<Self> {
+    fn new(
+        format: Format,
+        codec: Codec,
+        device: &str,
+        software: bool,
+        fps: u32,
+    ) -> io::Result<Self> {
         let mut command = Command::new("ffmpeg");
         command.args(["-nostdin", "-loglevel", "error"]);
         if !software {
@@ -74,7 +81,7 @@ impl Encoder {
             "-video_size",
             &size,
             "-framerate",
-            "30",
+            &fps.to_string(),
             "-probesize",
             "32",
             "-analyzeduration",
@@ -136,7 +143,7 @@ impl Encoder {
             "-b:v",
             "6M",
             "-g",
-            "60",
+            &(fps * 2).to_string(),
             "-flush_packets",
             "1",
         ]);

@@ -44,6 +44,8 @@ def main():
     sub.add_parser("manager")
     web = sub.add_parser("web", help="Serve the read-only session viewer on loopback")
     web.add_argument("--listen", default="127.0.0.1:8080", help="Loopback IP:port (default 127.0.0.1:8080)")
+    web.add_argument("--fps", type=int, choices=range(1, 61), metavar="FPS", default=30,
+                     help="Target frame rate, 1–60 (default 30)")
     web.add_argument("--codec", choices=["auto", "av1", "h264"], default="auto",
                      help="Prefer AV1 with H.264 fallback (auto), or require a specific codec")
     backend = web.add_mutually_exclusive_group()
@@ -106,7 +108,7 @@ def main():
         ensure_broker()
         binary = str(preview_binary())
         os.execv(binary, [binary, "--web", str(broker_dir() / "broker.sock"), a.listen, a.codec,
-                          a.backend])
+                          a.backend, str(a.fps)])
     elif a.cmd == "_broker":
         from broker import serve_broker
         serve_broker()

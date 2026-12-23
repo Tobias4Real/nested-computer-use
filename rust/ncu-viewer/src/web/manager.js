@@ -106,6 +106,20 @@ function packetReader(reader) {
   };
 }
 
+// Match the Vulkan sequence headers on every decoder reset, including
+// resizes. H.264 level 5.1 permits 983040 macroblocks per second.
+function vulkanCodec(name, width, height, fps) {
+  const hd = width <= 1920 && height <= 1088;
+  if (name === "av1") {
+    const level = hd ? (fps > 30 ? "09" : "08") : "13";
+    return `av01.0.${level}M.08`;
+  }
+  const blocks = Math.ceil(width / 16) * Math.ceil(height / 16);
+  const rate = blocks * fps;
+  const level = hd ? (fps > 30 ? 42 : 40) : rate > 2073600 ? 60 : rate > 983040 ? 52 : 51;
+  return "avc1.42E0" + level.toString(16);
+}
+
 async function watch(id, signal) {
   const codecs = {
     av1: { label: "AV1", codec: "av01.0.08M.08" },
@@ -125,8 +139,9 @@ async function watch(id, signal) {
   const selectedCodec = response.headers.get("X-NCU-Codec");
   if (!supported.includes(selectedCodec)) throw new Error("Unsupported stream codec.");
   const { label, codec } = codecs[selectedCodec];
-  const backend = { vulkan: "Vulkan Video", vaapi: "VA-API", software: "CPU" }[response.headers.get("X-NCU-Backend")];
-  const config = { codec, optimizeForLatency: true };
+  const path = response.headers.get("X-NCU-Backend");
+  const backend = { vulkan: "Vulkan Video", vaapi: "VA-API", software: "CPU" }[path];
+  const fps = Number(response.headers.get("X-NCU-FPS") || 30);
   const read = packetReader(response.body.getReader());
   let decoder;
   signal.addEventListener("abort", () => {
@@ -153,7 +168,7 @@ async function watch(id, signal) {
             if (canvas.width !== width || canvas.height !== height) {
               canvas.width = width;
               canvas.height = height;
-              byId("format").textContent = width + " × " + height + "  ·  " + label + "  ·  " + backend;
+              byId("format").textContent = width + " × " + height + "  ·  " + label + "  ·  " + backend + "  ·  " + fps + " FPS target";
               byId("state").textContent = "Live";
               byId("placeholder").hidden = true;
               canvas.hidden = false;
@@ -166,7 +181,10 @@ async function watch(id, signal) {
           }
         }
       });
-      decoder.configure(config);
+      decoder.configure({
+        codec: path === "vulkan" ? vulkanCodec(selectedCodec, width, height, fps) : codec,
+        optimizeForLatency: true
+      });
     }
     // Flushing would require a fresh keyframe. Let fetch apply backpressure
     // while the decoder catches up, preserving all frame references.

@@ -1,8 +1,14 @@
 // Regenerate with glslc -O nv12.comp -o nv12.spv
+//              glslc -O -DDIRECT nv12.comp -o nv12-direct.spv
 #version 450
 layout(local_size_x=8, local_size_y=8) in;
 layout(binding=0) readonly buffer Source { uint pixels[]; };
+#ifdef DIRECT
+layout(binding=1, r8) writeonly uniform image2D yPlane;
+layout(binding=2, rg8) writeonly uniform image2D uvPlane;
+#else
 layout(binding=1) writeonly buffer Destination { uint nv12[]; };
+#endif
 layout(push_constant) uniform Geometry {
     uint width, height, stride, pitch, rows, rgba, inverted;
 };
@@ -33,7 +39,17 @@ void main() {
                 uv[i+1] = 128.0 + (avg.r-a) * (112.0 / 0.7874);
             }
         }
+#ifdef DIRECT
+        for (uint i = 0; i < 4; i++)
+            imageStore(yPlane, ivec2(x+i, y+j), vec4(luma[i] / 255.0));
+#else
         nv12[((y+j)*pitch+x)/4] = packUnorm4x8(luma / 255.0);
+#endif
     }
+#ifdef DIRECT
+    imageStore(uvPlane, ivec2(x/2, y/2), uv / 255.0);
+    imageStore(uvPlane, ivec2(x/2+1, y/2), uv.zwxy / 255.0);
+#else
     nv12[((rows+y/2)*pitch+x)/4] = packUnorm4x8(uv / 255.0);
+#endif
 }

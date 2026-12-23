@@ -32,9 +32,15 @@ struct Server {
     token: String,
     codecs: &'static [Codec],
     backend: Backend,
+    fps: u32,
 }
 
-pub fn serve(broker: &str, listen: &str, codec: &str, backend: &str) -> io::Result<()> {
+pub fn serve(broker: &str, listen: &str, codec: &str, backend: &str, fps: &str) -> io::Result<()> {
+    let fps = fps
+        .parse::<u32>()
+        .ok()
+        .filter(|v| (1..=60).contains(v))
+        .ok_or_else(|| Error::other("Expected a frame rate from 1 to 60"))?;
     let codecs: &[Codec] = match codec {
         "auto" => &[Codec::Av1, Codec::H264],
         "av1" => &[Codec::Av1],
@@ -67,6 +73,7 @@ pub fn serve(broker: &str, listen: &str, codec: &str, backend: &str) -> io::Resu
         host,
         token,
         codecs,
+        fps,
         backend: match backend {
             "auto" => Backend::Auto,
             "vulkan" => Backend::Vulkan,
@@ -144,21 +151,42 @@ fn wait(peer: &TcpStream, fd: RawFd, events: i16, deadline: Option<Instant>) -> 
 // Keep capture starts on an absolute schedule. Small overruns consume
 // slack in the next period. Rebase after idle or a stall instead of
 // replaying missed ticks in a burst.
-struct Pacer(Instant);
+struct Pacer {
+    fps: u32,
+    period: Duration,
+    next: Instant,
+}
 
 impl Pacer {
-    const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 30);
+    fn new(fps: u32) -> Self {
+        Self {
+            fps,
+            period: Duration::from_secs_f64(1.0 / f64::from(fps)),
+            next: Instant::now(),
+        }
+    }
 
-    fn new() -> Self {
-        Self(Instant::now())
+    // A slow stream may wait a full second. Observe disconnects during
+    // that interval so a new viewer can acquire the preview immediately.
+    fn wait_until(peer: &TcpStream, next: Instant) -> io::Result<()> {
+        if next <= Instant::now() {
+            return Ok(());
+        }
+        // poll ignores the negative descriptor, leaving just the peer.
+        match wait(peer, -1, 0, Some(next)) {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(()),
+            result => result,
+        }
     }
 
     fn advance(&mut self, now: Instant) -> Instant {
-        if now >= self.0 + Self::PERIOD {
-            self.0 = now;
+        self.next += self.period;
+        // A capture can span one display refresh. If it just missed
+        // its deadline, start the next capture without an extra sleep.
+        if now >= self.next + self.period {
+            self.next = now + self.period;
         }
-        self.0 += Self::PERIOD;
-        self.0
+        self.next
     }
 }
 
@@ -166,7 +194,7 @@ fn headers(
     client: &mut TcpStream,
     status: &str,
     mime: &str,
-    stream: Option<(Codec, &str)>,
+    stream: Option<(Codec, &str, u32)>,
 ) -> io::Result<()> {
     write!(client, "HTTP/1.1 {status}\r\n\
         Connection: close\r\n\
@@ -176,10 +204,10 @@ fn headers(
         Referrer-Policy: no-referrer\r\n\
         Cross-Origin-Resource-Policy: same-origin\r\n\
         Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'\r\n")?;
-    if let Some((codec, backend)) = stream {
+    if let Some((codec, backend, fps)) = stream {
         write!(
             client,
-            "X-NCU-Codec: {}\r\nX-NCU-Backend: {backend}\r\n",
+            "X-NCU-Codec: {}\r\nX-NCU-Backend: {backend}\r\nX-NCU-FPS: {fps}\r\n",
             codec.name()
         )?;
     }
@@ -359,7 +387,7 @@ impl Server {
         let mut direct: Option<vulkan::Vulkan> = None;
         let initial = (codec, candidates.clone());
         let mut started = false;
-        let mut pacer = Pacer::new();
+        let mut pacer = Pacer::new(self.fps);
         'capture: loop {
             let frame =
                 match capture.next(|fd, deadline| wait(&client, fd, libc::POLLIN, deadline)) {
@@ -383,12 +411,20 @@ impl Server {
             // can retry the same frame without reacquiring the preview slot.
             let packet = loop {
                 let result = if frame.dma.is_some() {
-                    match vulkan::Vulkan::new(&frame, codec, node) {
+                    match vulkan::Vulkan::new(&frame, codec, node, self.fps) {
                         Ok(video) => direct.insert(video).first(&mut client, &frame),
                         Err(e) => Err(e),
                     }
                 } else {
-                    Encoder::packet(&mut encoder, &client, &frame, codec, node, software)
+                    Encoder::packet(
+                        &mut encoder,
+                        &client,
+                        &frame,
+                        codec,
+                        node,
+                        software,
+                        self.fps,
+                    )
                 };
                 match result {
                     Ok(packet) => break packet,
@@ -434,12 +470,12 @@ impl Server {
                     &mut client,
                     "200 OK",
                     "application/octet-stream",
-                    Some((codec, backend)),
+                    Some((codec, backend, self.fps)),
                 )?;
                 started = true;
             }
             client.write_all(packet)?;
-            thread::sleep(next.saturating_duration_since(Instant::now()));
+            Pacer::wait_until(&client, next)?;
             if let Some(video) = direct {
                 return video.stream(&mut client, capture, node, pacer);
             }
@@ -453,20 +489,31 @@ mod tests {
 
     #[test]
     fn pacing_does_not_accumulate_wakeup_delay() {
-        let start = Instant::now();
-        let mut pacer = Pacer(start);
-        for tick in 1..=90 {
-            let late = start + Pacer::PERIOD * (tick - 1) + Duration::from_millis(6);
-            assert_eq!(pacer.advance(late), start + Pacer::PERIOD * tick);
+        for fps in [1, 24, 30, 50, 60] {
+            let mut pacer = Pacer::new(fps);
+            let start = pacer.next;
+            for tick in 1..=90 {
+                let late = start + pacer.period * (tick - 1) + Duration::from_millis(6);
+                assert_eq!(pacer.advance(late), start + pacer.period * tick);
+            }
         }
     }
 
     #[test]
+    fn one_slow_refresh_does_not_add_another_frame_of_sleep() {
+        let mut pacer = Pacer::new(60);
+        let start = pacer.next;
+        let ready = start + Duration::from_millis(18);
+        assert!(pacer.advance(ready) <= ready);
+        assert_eq!(pacer.advance(ready), start + pacer.period * 2);
+    }
+
+    #[test]
     fn pacing_resumes_without_a_backlog_after_idle() {
-        let mut pacer = Pacer::new();
+        let mut pacer = Pacer::new(30);
         let resumed = Instant::now() + Duration::from_secs(60);
-        assert_eq!(pacer.advance(resumed), resumed + Pacer::PERIOD);
-        let stalled = resumed + Pacer::PERIOD * 2;
-        assert_eq!(pacer.advance(stalled), stalled + Pacer::PERIOD);
+        assert_eq!(pacer.advance(resumed), resumed + pacer.period);
+        let stalled = resumed + pacer.period * 3;
+        assert_eq!(pacer.advance(stalled), stalled + pacer.period);
     }
 }

@@ -1,0 +1,58 @@
+diff --git a/backend/headless/output.c b/backend/headless/output.c
+index a4cdb17c..da16939b 100644
+--- a/backend/headless/output.c
++++ b/backend/headless/output.c
+@@ -6,6 +6,7 @@
+ #include <wlr/util/log.h>
+ #include "backend/headless.h"
+ #include "types/wlr_output.h"
++#include "util/time.h"
+ 
+ static const uint32_t SUPPORTED_OUTPUT_STATE =
+ 	WLR_OUTPUT_STATE_BACKEND_OPTIONAL |
+@@ -28,7 +29,8 @@ static void output_update_refresh(struct wlr_headless_output *output,
+ 		refresh = HEADLESS_DEFAULT_REFRESH;
+ 	}
+ 
+-	output->frame_delay = 1000000 / refresh;
++	output->frame_period_ns = 1000LL * NSEC_PER_SEC / refresh;
++	output->next_frame_ns = 0;
+ }
+ 
+ static bool output_test(struct wlr_output *wlr_output,
+@@ -73,7 +75,20 @@ static bool output_commit(struct wlr_output *wlr_output,
+ 		};
+ 		output_defer_present(wlr_output, present_event);
+ 
+-		wl_event_source_timer_update(output->frame_timer, output->frame_delay);
++		// Track absolute refresh deadlines. Truncating a 60 Hz period
++		// to 16 ms makes a 30 FPS capture skip every few refreshes.
++		struct timespec now;
++		clock_gettime(CLOCK_MONOTONIC, &now);
++		int64_t ns = timespec_to_nsec(&now);
++		// Additional commits before the pending refresh share its deadline.
++		if (output->next_frame_ns <= ns) {
++			output->next_frame_ns += output->frame_period_ns;
++			if (output->next_frame_ns <= ns) {
++				output->next_frame_ns = ns + output->frame_period_ns;
++			}
++		}
++		int delay_ms = (output->next_frame_ns - ns + 999999) / 1000000;
++		wl_event_source_timer_update(output->frame_timer, delay_ms);
+ 	}
+ 
+ 	return true;
+diff --git a/include/backend/headless.h b/include/backend/headless.h
+index 21df86ea..5e0e6a44 100644
+--- a/include/backend/headless.h
++++ b/include/backend/headless.h
+@@ -21,7 +21,8 @@ struct wlr_headless_output {
+ 	struct wl_list link;
+ 
+ 	struct wl_event_source *frame_timer;
+-	int frame_delay; // ms
++	int64_t frame_period_ns;
++	int64_t next_frame_ns;
+ };
+ 
+ struct wlr_headless_backend *headless_backend_from_backend(

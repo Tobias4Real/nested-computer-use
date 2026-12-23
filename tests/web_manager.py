@@ -47,23 +47,29 @@ def decode(stream, expected, count=1, codec=None, initial=None):
     codec = codec or preferred
     assert stream.getheader("X-NCU-Codec") == codec, stream.getheaders()
     assert stream.getheader("X-NCU-Backend") == expected_backend, stream.getheaders()
+    assert stream.getheader("X-NCU-FPS") == str(fps), stream.getheaders()
     packets = []
     for index in range(count):
         dims, reset, data = initial if index == 0 and initial else frame(stream)
         assert dims == expected and reset == (index == 0), (dims, reset)
         packets.append(data)
-    if options.vulkan and codec == "h264" and count > 60:
-        # Without explicit reorder limits WebCodecs buffers pictures, drains
-        # them at each IDR, then pauses while the decoder queue fills again.
-        for keyframe in (packets[0], packets[60]):
+    demuxer = "obu" if codec == "av1" else "h264"
+    if options.vulkan and count > gop:
+        # Decode headers independently at the two-second keyframe boundary.
+        # WebCodecs needs explicit H.264 reorder limits to avoid IDR stalls.
+        fields = {b"seq_level_idx": 9 if fps > 30 else 8} if codec == "av1" else {
+            b"max_num_reorder_frames": 0, b"max_dec_frame_buffering": 1,
+            b"log2_max_frame_num_minus4": 3 if gop > 64 else 2,
+            b"level_idc": 42 if fps > 30 else 40,
+        }
+        for keyframe in (packets[0], packets[gop]):
             trace = subprocess.run(
-                ["ffmpeg", "-v", "info", "-f", "h264", "-i", "pipe:0", "-c:v", "copy",
+                ["ffmpeg", "-v", "info", "-f", demuxer, "-i", "pipe:0", "-c:v", "copy",
                  "-bsf:v", "trace_headers", "-f", "null", "-"],
                 input=keyframe, stderr=subprocess.PIPE, timeout=8, check=True,
             ).stderr.splitlines()
-            for field, value in [(b"max_num_reorder_frames", b"0"), (b"max_dec_frame_buffering", b"1")]:
-                assert any(field in line and line.endswith(b"= " + value) for line in trace), field
-    demuxer = "obu" if codec == "av1" else "h264"
+            for field, value in fields.items():
+                assert any(field in line and line.endswith(f"= {value}".encode()) for line in trace), field
     command = ["ffmpeg", "-v", "error", "-xerror", "-f", demuxer, "-i", "pipe:0"]
     if options.vulkan and count > 1:
         # Decode through the next keyframe. Sample the animated fixture after
@@ -87,15 +93,20 @@ def check_idle(stream, session_id):
     # The compositor can report initial damage just after the full capture.
     dims, reset, _ = frame(stream)
     assert dims == (900, 600) and reset
+    start = time.monotonic()
     for _ in range(10):
-        start = time.monotonic()
         dims, reset, key = frame(stream)
         assert dims == (900, 600) and not reset
-        if time.monotonic() - start > .2:
-            break
+        # At low rates the first delayed frame may still be initial damage.
+        # Include time spent waiting in select when timing the next packet.
+        received = time.monotonic()
+        if received - start > .2:
+            if not select.select([stream], [], [], max(.5, 1 / fps + .2))[0]:
+                break
+            assert fps <= 5, "Repeated idle refresh"
+        start = received
     else:
         raise AssertionError("Desktop did not settle")
-    assert not select.select([stream], [], [], .5)[0], "Repeated idle refresh"
     demuxer = "obu" if preferred == "av1" else "h264"
     command = ["ffmpeg", "-hide_banner", "-xerror", "-f", demuxer, "-i", "pipe:0"]
     trace = subprocess.run(
@@ -128,7 +139,10 @@ backend = parser.add_mutually_exclusive_group()
 backend.add_argument("--vaapi", action="store_true", help="Exercise FFmpeg VA-API encoders")
 backend.add_argument("--vulkan", action="store_true", help="Require direct Vulkan Video")
 parser.add_argument("--codec", choices=["auto", "av1", "h264"], default="auto")
+parser.add_argument("--fps", type=int, choices=range(1, 61), metavar="FPS")
 options = parser.parse_args()
+fps = options.fps or 30
+gop = 2 * fps
 expected_backend = "vulkan" if options.vulkan else "vaapi" if options.vaapi else "software"
 preferred = "h264" if options.codec == "h264" else "av1"
 with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
@@ -139,7 +153,12 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
         command = [str(ROOT / "ncu"), "web", "--listen"]
         denied = subprocess.run([*command, "0.0.0.0:0"], timeout=8, capture_output=True)
         assert denied.returncode and b"loopback" in denied.stderr
+        for invalid in ("0", "61", "1.5"):
+            denied = subprocess.run([*command, "127.0.0.1:0", "--fps", invalid], timeout=8, capture_output=True)
+            assert denied.returncode and b"--fps" in denied.stderr
         flags = ["--" + expected_backend]
+        if options.fps:
+            flags.extend(["--fps", str(fps)])
         if options.codec != "auto":
             flags.extend(["--codec", options.codec])
         # Only the test server sees the temporary encoder override below.
@@ -174,7 +193,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
         incompatible = {"auto": "unknown", "av1": "h264", "h264": "av1"}[options.codec]
         get("/stream/" + first, 406, **{"X-NCU-Codecs": incompatible}).close()
         with get("/stream/" + first, **{"X-NCU-Codecs": "h264, av1"}) as stream:
-            decode(stream, (800, 600), count=65 if options.vulkan else 5)
+            decode(stream, (800, 600), count=gop + 5 if options.vulkan else 5)
             get("/stream/" + first, 409).close()
             after = call("get_session", session_id=first)
             for key in ["attention", "epoch", "mode", "held_input"]:
@@ -205,7 +224,7 @@ with tempfile.TemporaryDirectory(prefix="ncu-web-") as directory:
                 decode(stream, (900, 600))
         if options.codec == "auto":
             with get("/stream/" + first, **{"X-NCU-Codecs": "h264"}) as stream:
-                decode(stream, (803, 603), count=65 if options.vulkan else 5, codec="h264")
+                decode(stream, (803, 603), count=gop + 5 if options.vulkan else 5, codec="h264")
         if options.codec == "auto" and not options.vulkan:
             # Make AV1 initialization fail on an idle desktop. The same first
             # frame must reach the real H.264 encoder on the selected backend.
@@ -226,7 +245,7 @@ os.execv({shutil.which("ffmpeg")!r}, sys.argv)
         get("/stream/" + second, 404).close()
         assert [row["id"] for row in json.load(get("/sessions"))] == [first]
         assert not (Path(directory) / "ffmpeg-called").exists()
-        print(f"PASS: {options.codec} streaming, codec negotiation, contention, ownership, resize, switching and stop")
+        print(f"PASS: {options.codec} streaming at {fps} FPS target, codec negotiation, contention, ownership, resize, switching and stop")
     finally:
         if server and server.poll() is None:
             server.terminate()
