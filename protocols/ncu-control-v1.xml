@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Added by Nested Computer Use contributors on 2026-09-08.
+  Further changes on 2026-09-11, 2026-10-23, 2026-11-30.
+  Define the private desktop control protocol.
+  Modification notice added on 2026-12-23.
+-->
 <protocol name="ncu_control_v1">
   <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
   <interface name="ncu_control_v1" version="6">

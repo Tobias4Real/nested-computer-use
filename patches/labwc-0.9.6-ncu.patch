@@ -1,10 +1,16 @@
 diff --git a/include/ncu.h b/include/ncu.h
 new file mode 100644
-index 0000000..8a3b38d
+index 0000000..3c782e4
 --- /dev/null
 +++ b/include/ncu.h
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,24 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Added by Nested Computer Use contributors on 2026-09-08.
++ * Further changes on 2026-09-11.
++ * Declare the private input and ownership interfaces.
++ * Modification notice added on 2026-12-23.
++ */
 +#ifndef LABWC_NCU_H
 +#define LABWC_NCU_H
 +#include <stdbool.h>
@@ -23,10 +29,17 @@ index 0000000..8a3b38d
 +void ncu_pointer_lock_changed(void);
 +#endif
 diff --git a/protocols/meson.build b/protocols/meson.build
-index 67c0d3d..277874b 100644
+index 67c0d3d..c401a12 100644
 --- a/protocols/meson.build
 +++ b/protocols/meson.build
-@@ -14,6 +14,7 @@ wayland_scanner_server = generator(
+@@ -1,3 +1,6 @@
++# Modified by Nested Computer Use contributors on 2026-09-08.
++# Generate server bindings for the NCU control protocol.
++# Modification notice added on 2026-12-23.
+ wl_protocol_dir = wayland_protos.get_variable('pkgdatadir')
+ wayland_scanner = find_program('wayland-scanner')
+ 
+@@ -14,6 +17,7 @@ wayland_scanner_server = generator(
  )
  
  server_protocols = [
@@ -36,11 +49,17 @@ index 67c0d3d..277874b 100644
  	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
 diff --git a/protocols/ncu-control-v1.xml b/protocols/ncu-control-v1.xml
 new file mode 100644
-index 0000000..77476ce
+index 0000000..6267cdf
 --- /dev/null
 +++ b/protocols/ncu-control-v1.xml
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,89 @@
 +<?xml version="1.0" encoding="UTF-8"?>
++<!--
++  Added by Nested Computer Use contributors on 2026-09-08.
++  Further changes on 2026-09-11, 2026-10-23, 2026-11-30.
++  Define the private desktop control protocol.
++  Modification notice added on 2026-12-23.
++-->
 +<protocol name="ncu_control_v1">
 +  <copyright>Copyright 2026. SPDX-License-Identifier: MIT</copyright>
 +  <interface name="ncu_control_v1" version="6">
@@ -124,10 +143,21 @@ index 0000000..77476ce
 +  </interface>
 +</protocol>
 diff --git a/src/input/cursor.c b/src/input/cursor.c
-index 9867956..d6d794d 100644
+index 9867956..b787a0b 100644
 --- a/src/input/cursor.c
 +++ b/src/input/cursor.c
-@@ -29,6 +29,7 @@
+@@ -1,4 +1,10 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Modified by Nested Computer Use contributors on 2026-09-08.
++ * Further changes on 2026-09-11, 2026-10-23.
++ * Filter pointer events and report pointer lock changes.
++ * Modification notice added on 2026-12-23.
++ */
+ #define _POSIX_C_SOURCE 200809L
+ #include "input/cursor.h"
+ #include <assert.h>
+@@ -29,6 +35,7 @@
  #include "input/tablet.h"
  #include "input/touch.h"
  #include "labwc.h"
@@ -135,7 +165,7 @@ index 9867956..d6d794d 100644
  #include "layers.h"
  #include "menu/menu.h"
  #include "output.h"
-@@ -779,6 +780,7 @@ handle_constraint_destroy(struct wl_listener *listener, void *data)
+@@ -779,6 +786,7 @@ handle_constraint_destroy(struct wl_listener *listener, void *data)
  		}
  		wl_list_init(&seat->constraint_commit.link);
  		seat->current_constraint = NULL;
@@ -143,7 +173,7 @@ index 9867956..d6d794d 100644
  	}
  
  	free(constraint);
-@@ -825,6 +827,7 @@ constrain_cursor(struct server *server, struct wlr_pointer_constraint_v1
+@@ -825,6 +833,7 @@ constrain_cursor(struct server *server, struct wlr_pointer_constraint_v1
  
  	if (!constraint) {
  		wl_list_init(&seat->constraint_commit.link);
@@ -151,7 +181,7 @@ index 9867956..d6d794d 100644
  		return;
  	}
  
-@@ -832,6 +835,7 @@ constrain_cursor(struct server *server, struct wlr_pointer_constraint_v1
+@@ -832,6 +841,7 @@ constrain_cursor(struct server *server, struct wlr_pointer_constraint_v1
  	seat->constraint_commit.notify = handle_constraint_commit;
  	wl_signal_add(&constraint->surface->events.commit,
  		&seat->constraint_commit);
@@ -159,7 +189,7 @@ index 9867956..d6d794d 100644
  }
  
  static void
-@@ -921,6 +925,7 @@ handle_motion(struct wl_listener *listener, void *data)
+@@ -921,6 +931,7 @@ handle_motion(struct wl_listener *listener, void *data)
  	struct seat *seat = wl_container_of(listener, seat, on_cursor.motion);
  	struct server *server = seat->server;
  	struct wlr_pointer_motion_event *event = data;
@@ -167,7 +197,7 @@ index 9867956..d6d794d 100644
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
  
-@@ -959,6 +964,7 @@ handle_motion(struct wl_listener *listener, void *data)
+@@ -959,6 +970,7 @@ handle_motion(struct wl_listener *listener, void *data)
  
  		preprocess_cursor_motion(seat, event->pointer,
  			event->time_msec, event->delta_x, event->delta_y);
@@ -175,7 +205,7 @@ index 9867956..d6d794d 100644
  	}
  }
  
-@@ -975,6 +981,7 @@ handle_motion_absolute(struct wl_listener *listener, void *data)
+@@ -975,6 +987,7 @@ handle_motion_absolute(struct wl_listener *listener, void *data)
  	 */
  	struct seat *seat = wl_container_of(listener, seat, on_cursor.motion_absolute);
  	struct wlr_pointer_motion_absolute_event *event = data;
@@ -183,7 +213,7 @@ index 9867956..d6d794d 100644
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
  
-@@ -987,6 +994,7 @@ handle_motion_absolute(struct wl_listener *listener, void *data)
+@@ -987,6 +1000,7 @@ handle_motion_absolute(struct wl_listener *listener, void *data)
  
  	preprocess_cursor_motion(seat, event->pointer,
  		event->time_msec, dx, dy);
@@ -191,7 +221,7 @@ index 9867956..d6d794d 100644
  }
  
  static void
-@@ -1295,6 +1303,7 @@ handle_button(struct wl_listener *listener, void *data)
+@@ -1295,6 +1309,7 @@ handle_button(struct wl_listener *listener, void *data)
  	 */
  	struct seat *seat = wl_container_of(listener, seat, on_cursor.button);
  	struct wlr_pointer_button_event *event = data;
@@ -199,7 +229,7 @@ index 9867956..d6d794d 100644
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
  
-@@ -1442,6 +1451,7 @@ handle_axis(struct wl_listener *listener, void *data)
+@@ -1442,6 +1457,7 @@ handle_axis(struct wl_listener *listener, void *data)
  	struct seat *seat = wl_container_of(listener, seat, on_cursor.axis);
  	struct server *server = seat->server;
  	struct wlr_pointer_axis_event *event = data;
@@ -208,10 +238,18 @@ index 9867956..d6d794d 100644
  	cursor_set_visible(seat, /* visible */ true);
  
 diff --git a/src/input/gestures.c b/src/input/gestures.c
-index b40da82..3dc15fb 100644
+index b40da82..de76deb 100644
 --- a/src/input/gestures.c
 +++ b/src/input/gestures.c
-@@ -4,6 +4,7 @@
+@@ -1,9 +1,15 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Modified by Nested Computer Use contributors on 2026-09-08.
++ * Filter host gestures by input ownership.
++ * Modification notice added on 2026-12-23.
++ */
+ #include "input/gestures.h"
+ #include <wlr/types/wlr_cursor.h>
  #include <wlr/types/wlr_pointer_gestures_v1.h>
  #include "common/macros.h"
  #include "labwc.h"
@@ -219,7 +257,7 @@ index b40da82..3dc15fb 100644
  #include "idle.h"
  
  static void
-@@ -11,6 +12,7 @@ handle_pinch_begin(struct wl_listener *listener, void *data)
+@@ -11,6 +17,7 @@ handle_pinch_begin(struct wl_listener *listener, void *data)
  {
  	struct seat *seat = wl_container_of(listener, seat, pinch_begin);
  	struct wlr_pointer_pinch_begin_event *event = data;
@@ -227,7 +265,7 @@ index b40da82..3dc15fb 100644
  
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
-@@ -24,6 +26,7 @@ handle_pinch_update(struct wl_listener *listener, void *data)
+@@ -24,6 +31,7 @@ handle_pinch_update(struct wl_listener *listener, void *data)
  {
  	struct seat *seat = wl_container_of(listener, seat, pinch_update);
  	struct wlr_pointer_pinch_update_event *event = data;
@@ -235,7 +273,7 @@ index b40da82..3dc15fb 100644
  
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
-@@ -38,6 +41,7 @@ handle_pinch_end(struct wl_listener *listener, void *data)
+@@ -38,6 +46,7 @@ handle_pinch_end(struct wl_listener *listener, void *data)
  {
  	struct seat *seat = wl_container_of(listener, seat, pinch_end);
  	struct wlr_pointer_pinch_end_event *event = data;
@@ -243,7 +281,7 @@ index b40da82..3dc15fb 100644
  
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
-@@ -51,6 +55,7 @@ handle_swipe_begin(struct wl_listener *listener, void *data)
+@@ -51,6 +60,7 @@ handle_swipe_begin(struct wl_listener *listener, void *data)
  {
  	struct seat *seat = wl_container_of(listener, seat, swipe_begin);
  	struct wlr_pointer_swipe_begin_event *event = data;
@@ -251,7 +289,7 @@ index b40da82..3dc15fb 100644
  
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
-@@ -64,6 +69,7 @@ handle_swipe_update(struct wl_listener *listener, void *data)
+@@ -64,6 +74,7 @@ handle_swipe_update(struct wl_listener *listener, void *data)
  {
  	struct seat *seat = wl_container_of(listener, seat, swipe_update);
  	struct wlr_pointer_swipe_update_event *event = data;
@@ -259,7 +297,7 @@ index b40da82..3dc15fb 100644
  
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
-@@ -77,6 +83,7 @@ handle_swipe_end(struct wl_listener *listener, void *data)
+@@ -77,6 +88,7 @@ handle_swipe_end(struct wl_listener *listener, void *data)
  {
  	struct seat *seat = wl_container_of(listener, seat, swipe_end);
  	struct wlr_pointer_swipe_end_event *event = data;
@@ -267,7 +305,7 @@ index b40da82..3dc15fb 100644
  
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
-@@ -90,6 +97,7 @@ handle_hold_begin(struct wl_listener *listener, void *data)
+@@ -90,6 +102,7 @@ handle_hold_begin(struct wl_listener *listener, void *data)
  {
  	struct seat *seat = wl_container_of(listener, seat, hold_begin);
  	struct wlr_pointer_hold_begin_event *event = data;
@@ -275,7 +313,7 @@ index b40da82..3dc15fb 100644
  
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
-@@ -103,6 +111,7 @@ handle_hold_end(struct wl_listener *listener, void *data)
+@@ -103,6 +116,7 @@ handle_hold_end(struct wl_listener *listener, void *data)
  {
  	struct seat *seat = wl_container_of(listener, seat, hold_end);
  	struct wlr_pointer_hold_end_event *event = data;
@@ -284,10 +322,20 @@ index b40da82..3dc15fb 100644
  	idle_manager_notify_activity(seat->seat);
  	cursor_set_visible(seat, /* visible */ true);
 diff --git a/src/input/keyboard.c b/src/input/keyboard.c
-index 0171dcd..d7ecd32 100644
+index 0171dcd..8a2b447 100644
 --- a/src/input/keyboard.c
 +++ b/src/input/keyboard.c
-@@ -16,6 +16,7 @@
+@@ -1,4 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Modified by Nested Computer Use contributors on 2026-09-08.
++ * Check input ownership for keys and modifiers.
++ * Modification notice added on 2026-12-23.
++ */
+ #define _POSIX_C_SOURCE 200809L
+ #include "input/keyboard.h"
+ #include <assert.h>
+@@ -16,6 +21,7 @@
  #include "input/ime.h"
  #include "input/key-state.h"
  #include "labwc.h"
@@ -295,7 +343,7 @@ index 0171dcd..d7ecd32 100644
  #include "menu/menu.h"
  #include "session-lock.h"
  #include "view.h"
-@@ -70,13 +71,13 @@ keyboard_get_all_modifiers(struct seat *seat)
+@@ -70,13 +76,13 @@ keyboard_get_all_modifiers(struct seat *seat)
  	 * to snap a window to a region during a window move operation.
  	 */
  	struct input *input;
@@ -311,7 +359,7 @@ index 0171dcd..d7ecd32 100644
  			modifiers |= wlr_keyboard_get_modifiers(kb->wlr_keyboard);
  		}
  	}
-@@ -133,6 +134,7 @@ handle_modifiers(struct wl_listener *listener, void *data)
+@@ -133,6 +139,7 @@ handle_modifiers(struct wl_listener *listener, void *data)
  	struct seat *seat = keyboard->base.seat;
  	struct server *server = seat->server;
  	struct wlr_keyboard *wlr_keyboard = keyboard->wlr_keyboard;
@@ -319,7 +367,7 @@ index 0171dcd..d7ecd32 100644
  
  	if (server->input_mode == LAB_INPUT_STATE_MOVE) {
  		/* Any change to the modifier state re-enable region snap */
-@@ -618,6 +620,7 @@ handle_key(struct wl_listener *listener, void *data)
+@@ -618,6 +625,7 @@ handle_key(struct wl_listener *listener, void *data)
  	struct keyboard *keyboard = wl_container_of(listener, keyboard, key);
  	struct seat *seat = keyboard->base.seat;
  	struct wlr_keyboard_key_event *event = data;
@@ -328,10 +376,17 @@ index 0171dcd..d7ecd32 100644
  	idle_manager_notify_activity(seat->seat);
  
 diff --git a/src/meson.build b/src/meson.build
-index a9afdc4..6c6ba48 100644
+index a9afdc4..3134b45 100644
 --- a/src/meson.build
 +++ b/src/meson.build
-@@ -20,6 +20,7 @@ labwc_sources = files(
+@@ -1,3 +1,6 @@
++# Modified by Nested Computer Use contributors on 2026-09-08.
++# Build the NCU compositor integration.
++# Modification notice added on 2026-12-23.
+ labwc_sources = files(
+   'action.c',
+   'buffer.c',
+@@ -20,6 +23,7 @@ labwc_sources = files(
    'resistance.c',
    'resize-outlines.c',
    'seat.c',
@@ -341,11 +396,17 @@ index a9afdc4..6c6ba48 100644
    'snap-constraints.c',
 diff --git a/src/ncu.c b/src/ncu.c
 new file mode 100644
-index 0000000..3dda924
+index 0000000..e8406fd
 --- /dev/null
 +++ b/src/ncu.c
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,446 @@
 +// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Added by Nested Computer Use contributors on 2026-09-08.
++ * Further changes on 2026-09-11, 2026-10-23, 2026-11-30.
++ * Manage input leases and the private control protocol.
++ * Modification notice added on 2026-12-23.
++ */
 +/* Opt-in, private-FD input ownership for a nested labwc session. */
 +#define _GNU_SOURCE
 +#include <stdlib.h>
@@ -786,10 +847,20 @@ index 0000000..3dda924
 +	unsetenv("LABWC_NCU_FD");
 +}
 diff --git a/src/seat.c b/src/seat.c
-index 8aa395c..016670b 100644
+index 8aa395c..b812622 100644
 --- a/src/seat.c
 +++ b/src/seat.c
-@@ -27,6 +27,7 @@
+@@ -1,4 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Modified by Nested Computer Use contributors on 2026-09-08.
++ * Limit nested input devices to keyboards and pointers.
++ * Modification notice added on 2026-12-23.
++ */
+ #include <assert.h>
+ #include <stdbool.h>
+ #include <strings.h>
+@@ -27,6 +32,7 @@
  #include "input/keyboard.h"
  #include "input/key-state.h"
  #include "labwc.h"
@@ -797,7 +868,7 @@ index 8aa395c..016670b 100644
  #include "output.h"
  #include "session-lock.h"
  #include "view.h"
-@@ -497,6 +498,7 @@ static void
+@@ -497,6 +503,7 @@ static void
  seat_update_capabilities(struct seat *seat)
  {
  	struct input *input = NULL;
@@ -805,7 +876,7 @@ index 8aa395c..016670b 100644
  	uint32_t caps = 0;
  
  	wl_list_for_each(input, &seat->inputs, link) {
-@@ -534,6 +536,9 @@ handle_new_input(struct wl_listener *listener, void *data)
+@@ -534,6 +541,9 @@ handle_new_input(struct wl_listener *listener, void *data)
  {
  	struct seat *seat = wl_container_of(listener, seat, new_input);
  	struct wlr_input_device *device = data;
@@ -816,10 +887,20 @@ index 8aa395c..016670b 100644
  
  	switch (device->type) {
 diff --git a/src/server.c b/src/server.c
-index b8abc63..adbe68b 100644
+index b8abc63..5431ad4 100644
 --- a/src/server.c
 +++ b/src/server.c
-@@ -53,6 +53,7 @@
+@@ -1,4 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Modified by Nested Computer Use contributors on 2026-09-08.
++ * Initialize NCU and restrict privileged Wayland interfaces.
++ * Modification notice added on 2026-12-23.
++ */
+ #define _POSIX_C_SOURCE 200809L
+ #include "config.h"
+ #include <signal.h>
+@@ -53,6 +58,7 @@
  #include "idle.h"
  #include "input/keyboard.h"
  #include "labwc.h"
@@ -827,7 +908,7 @@ index b8abc63..adbe68b 100644
  #include "layers.h"
  #include "magnifier.h"
  #include "menu/menu.h"
-@@ -303,6 +304,10 @@ server_global_filter(const struct wl_client *client, const struct wl_global *glo
+@@ -303,6 +309,10 @@ server_global_filter(const struct wl_client *client, const struct wl_global *glo
  	struct server *server = (struct server *)data;
  	/* Silence unused var compiler warnings */
  	(void)iface; (void)server;
@@ -838,7 +919,7 @@ index b8abc63..adbe68b 100644
  
  #if HAVE_XWAYLAND
  	struct wl_client *xwayland_client = (server->xwayland && server->xwayland->server)
-@@ -639,6 +644,7 @@ server_init(struct server *server)
+@@ -639,6 +649,7 @@ server_init(struct server *server)
  	server->text_input_manager = wlr_text_input_manager_v3_create(
  		server->wl_display);
  	seat_init(server);

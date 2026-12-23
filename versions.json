@@ -27,7 +27,7 @@
     "wlr-virtual-pointer-unstable-v1.xml": "3ff6d540be0bc5228195bf072bde42117ea17945a5c2061add5d3cf97d6bb524",
     "wlr-foreign-toplevel-management-unstable-v1.xml": "ea1008781ec4af7a5ceb131914081405c71336fdd7e600103bcc940c15fc741f",
     "virtual-keyboard-unstable-v1.xml": "7ad7870003ecd592cae47dc19d277a609b7f18fd7b7be012623cf3225a7294f5",
-    "ncu-control-v1.xml": "851942c6b7668674afce6901cb777f0d642de828cab419c14771b377c63d9798",
+    "ncu-control-v1.xml": "61d53b4df94b7f5dba089c64acad7befd63a2398c95d290ed77199ca431e2bd1",
     "linux-dmabuf-v1.xml": "2735bb4589cbb364dfcb6a821dd3abbf0c0257956b716b9691718ddfd453df4c",
     "relative-pointer-unstable-v1.xml": "ab4930dd3084f732b6fdd12ee6dbd0a112a758ed8a57b170366391dbeb1a22ff",
     "pointer-constraints-unstable-v1.xml": "f980fac900ba1dcfbbe97f588fc17b893926bd2b57624563653a1bfe4d035948"
