@@ -54,5 +54,7 @@ fi
 check_subproject_pins
 # Meson has now fetched the pinned wlroots checkout, including on clean builds.
 apply_pinned_patch vendor/labwc/subprojects/wlroots patches/wlroots-0.19.3-headless-timing.patch
+# libinput 1.33 adds a camera cover switch unknown to wlroots 0.19.3.
+apply_pinned_patch vendor/labwc/subprojects/wlroots patches/wlroots-0.19.3-libinput-switch.patch
 ninja -C build/labwc
 ./scripts/build-client.sh
