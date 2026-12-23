@@ -195,8 +195,11 @@ class Isolation(unittest.TestCase):
 
         xml = (ROOT / "protocols/ncu-control-v1.xml").read_text()
         versions = json.loads((ROOT / "versions.json").read_text())
-        self.assertEqual(hashlib.sha256(xml.encode()).hexdigest(),
-                         versions["protocols"]["ncu-control-v1.xml"])
+        hashes = {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (ROOT / "protocols").glob("*.xml")
+        }
+        self.assertEqual(hashes, versions["protocols"])
         patch = (ROOT / "patches/labwc-0.9.6-ncu.patch").read_text()
         section = patch.split("+++ b/protocols/ncu-control-v1.xml\n", 1)[1].split("diff --git", 1)[0]
         self.assertEqual("".join(line[1:] + "\n" for line in section.splitlines()

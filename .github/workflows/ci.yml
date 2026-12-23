@@ -1,0 +1,26 @@
+name: Fedora build and unit tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: fedora:45
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: ./scripts/install-deps-fedora.sh --build-only
+      - name: Build patched labwc, Wayland helper and viewer
+        run: ./scripts/build.sh
+      - name: Check Python and protocol definitions
+        run: |
+          /usr/bin/python3 -m compileall -q src tests
+          /usr/bin/python3 tests/unit.py
+      - name: Run Rust unit tests
+        run: cargo test --locked --manifest-path rust/Cargo.toml
